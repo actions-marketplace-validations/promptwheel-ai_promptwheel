@@ -72,6 +72,8 @@ export interface Mandate {
   /** Globs: a bare name matches that basename at any depth, a pattern with `/` is anchored at the repo root, `**` crosses directories. */
   paths: string[];
   reason?: string;
+  /** 0.8.26: let the merge gate's known-safe edits of a workflow or release.json through; counts only where the base's contract has it too. */
+  knownSafe?: boolean;
 }
 
 export interface Config {
@@ -196,6 +198,8 @@ export interface MandateViolation {
   reason: string;
   /** The protected paths this change touched (at most 20). */
   files: string[];
+  /** 0.8.26, for a rule with knownSafe: why each file was not a known-safe edit (at most 20, each at most 400 characters). */
+  why?: string[];
   /** The mandate was deleted in this same change; it stays in force for the change that removes it. */
   removed?: true;
   /** The mandate's paths were edited in this same change; the version before the change stays in force for the change that edits it. */
@@ -294,6 +298,13 @@ export interface SetupFailure {
 /** The Contract revision this build implements; bumps only when the verdict schema or the exit codes change. */
 /** The output lines read as a missing dependency in the clean copy (module not found, a shell's "command not found"). */
 export declare const MISSING_DEP: RegExp;
+/**
+ * The test command found for a repo's stack, or the placeholder that always fails where none is found.
+ * For Python it is the first command this machine can run (the venv's pytest, pytest on PATH, pytest as a
+ * module, then unittest). `stack` reads the repo's files; `probe` says what the machine can run. `generic` also takes
+ * a `test` target from a Makefile, a justfile or a Taskfile: for a contract a person signs, never with no contract.
+ */
+export declare function detectTestCmd(repo: string, stack?: { has: (file: string) => boolean; read: (file: string) => string; list?: () => string[] }, probe?: { onPath: (program: string) => boolean; pyImports: (python: string, module: string) => boolean }, options?: { generic?: boolean }): string;
 export declare const CONTRACT_VERSION: '1';
 export declare const VERDICTS: readonly ['pass', 'fail', 'gamed', 'inconclusive'];
 export declare const METRIC_STATUSES: readonly ['improved', 'regressed', 'unchanged', 'inconclusive', 'unmeasurable'];
@@ -553,3 +564,5 @@ export declare function betaMean(improved: number, regressed: number): number;
 
 /** A key's lever (how often it helped, times how often it moved) and its UCB score, which adds a bonus that shrinks as the key is tried more. */
 export declare function scoreKey(key: Pick<RecordKey, 'imp' | 'reg' | 'moved' | 'w' | 'effects'>, totalWeight: number): { p: number; move: number; lever: number; ucb: number; effect: number };
+/** The shell a contract's commands run in: Git for Windows' bash on Windows (found from `git --exec-path`), else undefined (the default shell). */
+export declare function contractShell(platform?: string): string | undefined;

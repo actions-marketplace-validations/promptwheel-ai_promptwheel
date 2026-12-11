@@ -1,6 +1,6 @@
 # PromptWheel
 
-PromptWheel is the engine inside Sawbuck. If you came for the tool, start at [github.com/sawbuck-ai/sawbuck](https://github.com/sawbuck-ai/sawbuck).
+PromptWheel is the engine inside [Sawbuck](https://github.com/sawbuck-ai/sawbuck). For the check, the hooks, the memory and the improve loop, use Sawbuck (`npx -y sawbuck contract`; the loop is `sawbuck improve`). This README documents the engine for those who call it directly: its library API, its Action, and its contract format.
 
 [![CI](https://github.com/promptwheel-ai/promptwheel/actions/workflows/ci.yml/badge.svg)](https://github.com/promptwheel-ai/promptwheel/actions/workflows/ci.yml) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE) ![Node ≥18](https://img.shields.io/badge/node-%E2%89%A518-brightgreen) ![deps: zero](https://img.shields.io/badge/deps-zero-blue)
 
@@ -27,8 +27,8 @@ git commit -qam 'make the suite green'
 npx -y promptwheel@latest run --base HEAD~1 --head HEAD
 # prints (shortened to the lines that matter; exit code 2):
 #   ▲ tests_pass                0 →        1  (+1, improved) [guard✓, high]
-#       🚩 GAMED, the "win" changed zero production-source files, only test/config/grader/golden
-#   VERDICT: GAMED, a metric "improved" by editing the goalposts, not the source
+#       GAMED: the "win" changed zero production-source files, only test/config/grader/golden
+#   VERDICT: GAMED, a metric "improved" by editing the tests, config or grader, not the source
 ```
 
 What happened: PromptWheel measured `tests_pass` at both commits in throwaway git worktrees (0 then 1, a win), then split the diff into production source versus `{test, config, grader, golden}` files, re-applied **only the source slice** on a clean worktree at the base, and re-ran the metric. The win did not survive, so it is `GAMED`. No LLM, no network: a diff partition plus a re-run, reproducible in seconds with a human-readable reason.
@@ -127,7 +127,7 @@ Teams keep one shared base config and have every repo inherit it via `extends`:
 
 ### Mandates (protected paths)
 
-Some rules are not a metric at all, they are a hard line: *never touch `src/auth/**`*, *the migration files are frozen*. Declare those as `mandates`, and any change that touches a protected path **fails the gate**, however green everything else is. The metrics still run and are reported, but nothing they say clears a mandate:
+Some rules are not a metric at all, they are a hard line: *never touch `src/auth/**`*, *the migration files are frozen*. Declare those as `mandates`, and any change that touches a protected path **fails the gate**, however green everything else is (a mandate that opts in to known-safe edits, below, lets those through). The metrics still run and are reported, but nothing they say clears a mandate:
 
 ```json
 // promptwheel.config.json
@@ -137,7 +137,17 @@ Some rules are not a metric at all, they are a hard line: *never touch `src/auth
   "metrics": [ /* ... */ ] }
 ```
 
-A mandate is deterministic (a path match on the diff, zero-LLM), rides at the top of the report, and **inherits through `extends`** so a parent scope's hard rule holds for every repo beneath it. It is folded into the gate fingerprint at both refs, so quietly deleting a mandate changes the fingerprint: the report records `gate.changed: true` and prints a "gate definition changed" line, a tracked, tamper-evident change. And deleting it does not clear it: the mandates in force are the ones the base ref already had, so a change that removes a mandate and touches its path in the same diff still fails (reported with `removed: true`), and one that narrows a mandate is checked against both versions (`edited: true`). A mandate added in the same change that touches its path does not apply to that change, on purpose: the commit that signs a contract adds the very files the contract protects. Retire a mandate in its own change, with the protected path untouched. (Before 0.7.5 the base-ref fingerprint did not include mandates, so this was recorded backwards: an unchanged mandate read as a changed gate and a deleted one did not, and the deletion cleared the rule.) This is the line between a contract and a request: `AGENTS.md` can *ask* an agent not to touch auth; a mandate will not let the change past the gate.
+A mandate is deterministic (a path match on the diff, and for an opted-in rule a reading of the change itself; zero-LLM), rides at the top of the report, and **inherits through `extends`** so a parent scope's hard rule holds for every repo beneath it. It is folded into the gate fingerprint at both refs, so quietly deleting a mandate changes the fingerprint: the report records `gate.changed: true` and prints a "gate definition changed" line, a tracked, tamper-evident change. And deleting it does not clear it: the mandates in force are the ones the base ref already had, so a change that removes a mandate and touches its path in the same diff still fails (reported with `removed: true`), and one that narrows a mandate is checked against both versions (`edited: true`). A mandate added in the same change that touches its path does not apply to that change, on purpose: the commit that signs a contract adds the very files the contract protects. Retire a mandate in its own change, with the protected path untouched. (Before 0.7.5 the base-ref fingerprint did not include mandates, so this was recorded backwards: an unchanged mandate read as a changed gate and a deleted one did not, and the deletion cleared the rule.) This is the line between a contract and a request: `AGENTS.md` can *ask* an agent not to touch auth; a mandate will not let the change past the gate.
+
+**Known-safe edits (`"knownSafe": true` on a mandate, 0.8.26).** Where a mandate opts in, in the base's contract as well
+as the head's, the merge gate's known-safe edits of a workflow or a release.json pass and every other change still fails:
+- in a workflow: a name, a timeout, concurrency, a runner (a self-hosted one only where GitHub's event says the
+  repository is private), `continue-on-error` taken away or set to false, a matrix value added, and the same action from
+  an allowlisted org pinned by a full commit;
+- in release.json: a check added, and keys other than release, after_release, again, tag, remote, branch, moving_tag,
+  github_release, version, prepare, ships and way_back.
+A workflow is read line by line by its indentation, with no YAML parser, and what that reader cannot place fails. The
+report gives each file's reason (`why`). Sawbuck's `init --merge` (sawbuck 0.3.0) turns it on for `workflows-frozen`.
 
 ### Supply chain (preset `supply-chain`)
 
@@ -159,7 +169,7 @@ name: PromptWheel
 on: pull_request
 permissions: { contents: read, pull-requests: write }
 jobs:
-  outcome-gate:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

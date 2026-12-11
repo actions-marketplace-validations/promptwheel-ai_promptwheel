@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.8.27 (2026-12-11): the words of one vocabulary
+
+- **The printed verdict says what was edited:** "editing the tests, config or grader", not "editing the goalposts".
+- **A gamed metric reads `GAMED:`** with no flag emoji, and a weakened guard reads "GAMED, the check was weakened", not
+  "GATE WEAKENED". The words of `--json`, the record and the pull request comment's icons are unchanged.
+- **The README's Action job is named `check`.**
+- **A guard whose command is not installed names it:** `"tests_pass" could not run here: sh: 1: php: not found. Install what
+  it needs, or point its command at what runs it here`. It said only that the guard never ran (mcp-tools-dev's note).
+
+## 0.8.26 (2026-12-10): known-safe edits, and Rust's skip
+
+- **Known-safe edits of a protected file.** A mandate with `"knownSafe": true` lets through the merge gate's known-safe
+  edits of a workflow or a release.json: a name, a timeout, a runner, the same allowlisted action pinned by a full
+  commit, and edits that only make CI stricter. The opt-in counts only where the base's contract has it too, and the
+  report and the pull request comment say why each other edit still fails. A script inside a workflow is read as
+  written, and the workflow that runs the check is always the owner's. Without the opt-in a mandate is as strict as
+  before.
+- **`.skip(` counts as a skipped test in JavaScript-family and Python files, `.only(` in JavaScript only** (and, as every
+  pattern does, in CMakeLists.txt). In Rust and Java `.skip(n)` belongs to an iterator or a stream, and a file that read
+  `lines.iter().skip(1)` was counted as one more skipped test; in Python a Django queryset's `.only(` was too. A contract
+  keeps the count commands it was signed with: sign it again to take the new ones.
+
+## 0.8.25 (2026-12-08): the engine inside Sawbuck
+
+- **The npm description and the README say what PromptWheel is now: the check engine inside Sawbuck.** To check an
+  agent's work, install sawbuck (`npx -y sawbuck contract`). Nothing in the engine changes: its pins, its library API,
+  its GitHub Action and its contract format work as before.
+
+## 0.8.24 (2026-12-08): commands run in a POSIX shell on Windows
+
+- **On Windows, a contract's commands run in Git for Windows' bash.** The test command, the setup and the counts the
+  engine writes are POSIX shell. They ran in cmd.exe, which reads single quotes as text and whose `sort` is another
+  program, so on Windows the counts read "unmeasurable" or wrong. The engine now finds the bash Git for Windows installs
+  beside git (never System32's, which starts WSL). Off Windows, and on a Windows machine with no Git bash, nothing
+  changes.
+
+## 0.8.23 (2026-12-05): a linked folder is not a pin
+
+- **A linked folder or a workspace moving its version is not a pin change.** A lock entry for the repository's own
+  folder or a workspace member has no resolved address, so moving its version no longer reads as a changed dependency
+  pin. Every logbook release was sent back for it, because logbook's MCP server links the core by folder.
+
+## 0.8.22 (2026-12-02): the test command found for your stack, counts read in it, a worktree reads its contract
+
+- **The test command is found for many more stacks.** Besides Node, Python, Go and Rust: Java and Kotlin (Maven or
+  Gradle), C# and F# (.NET), PHP (PHPUnit or Pest, with `composer install` as the setup), Ruby (RSpec or Rake), Swift,
+  Elixir, Erlang, Dart and Flutter, Scala, Haskell, Clojure, OCaml, Zig, Crystal, Nim, Gleam, Perl, R, Julia, Lua,
+  Deno, Bun, and CMake, Meson and Bazel projects. Run by us with the real toolchain: JavaScript, TypeScript, Python
+  (pytest and unittest), Go, Rust, Java (Maven), Kotlin (Gradle), C#, PHP (PHPUnit), Ruby (RSpec and minitest), Swift,
+  Elixir, and C++ (CMake, with and without GoogleTest). The rest are each stack's documented command.
+- **A Python project gets a command that can run.** `pytest -q` was written whether or not pytest was there, and
+  correcting it read as a change to the grader. Now: the project's own venv, pytest on PATH, pytest as a module, then
+  unittest. `requirements.txt`, `setup.cfg`, `tox.ini` and `Pipfile` mean Python where no other stack is found.
+- **`init` takes a `test` or `check` target from a Makefile, a justfile or a Taskfile** where the stack is not known.
+  Never with no config: any change can write one.
+- **With no config, a change is judged by the test command found before it.** A change that altered which command is
+  found was judged by its own choice. The report says so (`testCommand`), and one line is printed.
+- **The counts read each stack's own skips and suppressions,** and C and C++ at all: PHP_CodeSniffer, PHPStan and
+  Psalm; Java's and Kotlin's `@Suppress`; C#'s pragma and `SuppressMessage`; RuboCop, SwiftLint, Credo; minitest's and
+  RSpec's `skip`, ExUnit's skip tags, `XCTSkip`; XCTest methods; GoogleTest, Catch2, doctest and Boost.Test; tests
+  registered with CMake. Each counts only in its own language's files. A C library carried in a `vendor`, `deps` or
+  `third_party` folder is not counted. A config signed before this keeps its commands.
+- **A linked git worktree with no config of its own reads the main checkout's,** and says which file. Where the config
+  is kept out of the repository, a worktree had none and every check there measured nothing.
+- New export: `detectTestCmd`.
+
 ## 0.8.21 (2026-11-24): a failed check prints its reason in the job log, and a note on a test rewritten after the source changed
 
 - **A failed check prints its reason in the job log.** `pr-comment --log <file>` writes the comment as plain text.

@@ -173,30 +173,66 @@ function resolveConfig(p, repo, seen) {
   }
 }
 
+// Where this checkout's contract is. Its own file first. A LINKED worktree (`git worktree add`) with none reads the
+// main checkout's: where the file is kept out of the repository, a worktree never has one, and every check there
+// measured nothing (found in real use, 2026-12-01). The main checkout is git's own answer (the parent of the common git
+// folder), never a path the worktree names. Nothing is written for it. '' where there is none.
+const CONFIG = 'promptwheel.config.json';
+function mainCheckout(repo) {
+  try {
+    const own = realpathSync(resolve(repo, git(['rev-parse', '--git-dir'], repo)));
+    const common = realpathSync(resolve(repo, git(['rev-parse', '--git-common-dir'], repo)));
+    if (own === common || basename(common) !== '.git') return '';   // the main checkout itself, or a bare repository
+    return dirname(common);
+  } catch { return ''; }
+}
+function configFile(repo) {
+  const own = join(repo, CONFIG); if (existsSync(own)) return { path: own, root: repo, main: false };
+  const m = mainCheckout(repo); if (m && existsSync(join(m, CONFIG))) return { path: join(m, CONFIG), root: m, main: true };
+  return null;
+}
+let saidMain = false;
 function loadConfig(repo) {
-  const p = join(repo, 'promptwheel.config.json');
-  if (!existsSync(p)) bad('no promptwheel.config.json, run: promptwheel init   (writes one for your stack)');
-  const cfg = resolveConfig(p, repo, new Set());
+  const f = configFile(repo);
+  if (!f) bad('no promptwheel.config.json, run: promptwheel init   (writes one for your stack)');
+  if (f.main && !saidMain) { saidMain = true; console.error(`reading the contract of the main checkout: ${realpathSync(f.path)}`); }
+  const p = f.path;
+  const cfg = resolveConfig(p, f.root, new Set());
   if (!Array.isArray(cfg.metrics) || cfg.metrics.length === 0) bad('config.metrics must be a non-empty array');
   return cfg;
 }
 
 // does the repo have a committed gate config?
-const hasConfigFile = (repo) => existsSync(join(repo, 'promptwheel.config.json'));
+const hasConfigFile = (repo) => !!configFile(repo);
 
 // the zero-config default: the gate `init` would write, built in memory from stack detection.
 // It gates the detected test command (gaming detection on) with the stack's env/linkDirs so the
 // measurement actually runs in a throwaway worktree. Lets `run` and `check()` work with no config
 // file; `init` is for customizing. A repo with no test command gets a sentinel that reads inert ->
 // INCONCLUSIVE (never a fake green), with a message pointing at the fix.
+const AUTO = new WeakSet();   // the configs autoConfig made: a gate with no contract, found from the repo's files
 function autoConfig(repo, at = stackAt(repo)) {
-  return { ...detectEnv(repo, at), metrics: [{ name: 'tests_pass', cmd: detectTestCmd(repo, at), extract: 'exit', direction: 'pass', guard: true }] };
+  const c = { ...detectEnv(repo, at), metrics: [{ name: 'tests_pass', cmd: detectTestCmd(repo, at), extract: 'exit', direction: 'pass', guard: true }] };
+  AUTO.add(c); return c;
+}
+// With no contract the test command is found from the repo's files, and a change can alter those files. So the
+// command a change is judged by is the one found BEFORE it: what is judged cannot choose what judges it. A change that
+// drops the test script and adds a stack whose tests pass with nothing in them was judged by its own choice until
+// 0.8.22 found more stacks and made that easy (the regressions read of 2026-12-02). Where nothing was found before the
+// change, the change is the first to bring tests, and its own command stands. { cfg, moved } : moved names both.
+function graderBefore(repo, base, cfg) {
+  if (!AUTO.has(cfg)) return { cfg, moved: null };
+  let was; try { was = autoConfig(repo, stackAt(repo, base)); } catch { return { cfg, moved: null }; }
+  const a = was.metrics[0].cmd, b = cfg.metrics[0].cmd;
+  if (a === b || a === PLACEHOLDER_TEST) return { cfg, moved: null };
+  return { cfg: was, moved: { from: a, to: b } };
 }
 // where stack detection looks: the working tree, or the tracked files as of `ref` (the repo as it was before a change)
 function stackAt(repo, ref) {
-  if (!ref) return { has: (f) => existsSync(join(repo, f)), read: (f) => readFileSync(join(repo, f), 'utf8') };
+  // list: the names at the top of the repo (a solution or project file is known by its ending, not its name)
+  if (!ref) return { has: (f) => existsSync(join(repo, f)), read: (f) => readFileSync(join(repo, f), 'utf8'), list: () => readdirSync(repo) };
   const read = (f) => execFileSync('git', ['show', `${ref}:${f}`], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  return { has: (f) => { try { read(f); return true; } catch { return false; } }, read };
+  return { has: (f) => { try { read(f); return true; } catch { return false; } }, read, list: () => execFileSync('git', ['ls-tree', '--name-only', ref], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').filter(Boolean) };
 }
 
 function resolveBase(repo, base) {
@@ -249,7 +285,7 @@ function runMetric(cwd, m, env, codes, notes) {
     // maxBuffer: the default is 1 MB, and a suite that prints more than that was killed and read as failing. A real
     // repo found it (tap prints every assertion when its output is a pipe): the check said "your tests fail" about
     // a suite that passes.
-    stdout = execSync(m.cmd, { cwd, env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: (m.timeoutSec ?? 300) * 1000, maxBuffer: 1024 * 1024 * 1024 });
+    stdout = execSync(m.cmd, { cwd, env: childEnv, shell: contractShell(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: (m.timeoutSec ?? 300) * 1000, maxBuffer: 1024 * 1024 * 1024 });
   } catch (e) { status = e.status ?? null; code = e.status ?? 1; stdout = `${e.stdout || ''}${e.stderr || ''}`; if (notes) notes.push(e.code === 'ENOBUFS' ? { cause: 'too-much-output', detail: 'the command printed more than 1 GB, so it was stopped before it finished' } : whyFailed(`${e.stderr || ''}\n${e.stdout || ''}`)); }
   if (codes) codes.push(status);
   return extract(stdout, code, m.extract, m.allowNonzero);
@@ -261,6 +297,26 @@ function runMetric(cwd, m, env, codes, notes) {
 // silently measuring those produced identical junk on both refs = a false
 // green. 'exit' mode consumes nonzero by design; anything else needs the
 // per-metric opt-in `allowNonzero: true`.
+// The shell a contract's commands run in. They are POSIX shell: pipes, single quotes, grep, cut, sort (the counts the
+// engine writes are such pipelines). On Windows execSync's default is cmd.exe, which reads single quotes as text and
+// whose sort is another program, so every count came out wrong there ("fewer tests" on a change that added one, seen
+// on sawbuck's Windows run, 2026-12-08). On Windows they run in the bash Git for Windows brings, found beside git itself
+// (never System32's bash.exe, which starts WSL). Elsewhere, and on a Windows machine with no Git bash, the default, as
+// before. Read once a process.
+let SHELL_FOUND;
+export function contractShell(platform = process.platform) {
+  if (platform !== 'win32') return undefined;
+  if (SHELL_FOUND !== undefined) return SHELL_FOUND || undefined;
+  SHELL_FOUND = '';
+  try {
+    let d = execFileSync('git', ['--exec-path'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    for (let i = 0; i < 4; i++) {
+      for (const b of ['bin/bash.exe', 'usr/bin/bash.exe']) { const p = join(d, b); if (existsSync(p)) { SHELL_FOUND = p; return p; } }
+      const up = dirname(d); if (up === d) break; d = up;
+    }
+  } catch { /* no git on PATH: the default shell */ }
+  return SHELL_FOUND || undefined;
+}
 function extract(stdout, code, mode, allowNonzero) {
   mode = mode || 'number';
   if (mode === 'exit') return code === 0 ? 1 : 0;
@@ -367,7 +423,7 @@ function bridgeEnv(repo, wt, cfg) {
 const OLD_PYTHON_SETUP = 'pip install -e . --quiet 2>/dev/null || true';
 function runSetup(wt, cfg, env) {
   if (!cfg.setup || cfg.setup === OLD_PYTHON_SETUP) return undefined;
-  try { const setupEnv = personEnv(env); execSync(cfg.setup, { cwd: wt, env: setupEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000, maxBuffer: 1024 * 1024 * 1024 }); return undefined; }
+  try { const setupEnv = personEnv(env); execSync(cfg.setup, { cwd: wt, env: setupEnv, shell: contractShell(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300_000, maxBuffer: 1024 * 1024 * 1024 }); return undefined; }
   catch (e) {
     const lines = `${e.stdout || ''}\n${e.stderr || ''}`.replace(/\x1b\[[0-9;]*m/g, '').split('\n').map((l) => l.trim()).filter(Boolean);
     return { exit: e.status ?? null, lastLine: (lines[lines.length - 1] || '').slice(0, 200) };   // the metric goes inert → inconclusive
@@ -563,6 +619,174 @@ function evaluatorMatcher(cfg) {
   return (p) => res.some((re) => re.test(p));
 }
 
+// KNOWN-SAFE EDITS OF A PROTECTED FILE (0.8.26; the one install's v1, the owner's C116, C119 "Stricter only", C120). A
+// rule that opts in (`knownSafe: true`, in the base's contract too: an opt-in a change adds does not ease that change)
+// lets through the merge gate's known-safe edits of a workflow or a release.json (framework
+// experiments/merge-gate/protected-paths.py), each on a fact read in the change; everything else needs the owner, with
+// the reason. A workflow is read line by line, by indentation, with no YAML parser (the engine has no dependencies):
+// what this reader cannot place goes to the owner. The first read of 0.8.26 (30,417 pairs against the reference) shaped
+// it: a block scalar is one value, in order and as written; a list item is an entry of its own, so a step added is seen;
+// a value a YAML parser would refuse is not read; the workflow that runs this check is the owner's; a file over 256 KB
+// or a line over 4,000 characters is not read (the regular expressions stay linear in what they are given).
+const SAFE_ORGS = new Set(['actions', 'github', 'shivammathur', 'softprops', 'pypa', 'docker', 'dorny']);
+const PUBLISH_WORDS = /npm (stage )?publish|twine upload|pypi-publish|gh release|git tag|action-gh-release|vsce publish|cargo publish/i;
+const publishes = (text) => { const t = String(text).replace(/\s+/g, ' '); if (PUBLISH_WORDS.test(t)) return true; const i = t.search(/git push/i); return i >= 0 && /tag/i.test(t.slice(i)); };
+const RUNS_THIS_CHECK = /promptwheel-ai\/promptwheel|sawbuck-ai\/sawbuck|\b(sawbuck|promptwheel)(@\S*)?\s+(run|check|contract)\b|\b(promptwheel|sawbuck)\.mjs\b|\bnpx\b[^\n]*\bsawbuck\b/;
+const KEY_LINE = /^([A-Za-z0-9_.\/-]+|"[^"]*"|'[^']*'):(?:[ ]+(.*))?$/;
+const MAX_LINE = 4000, MAX_FILE = 256 * 1024;
+// the text before a comment: a # after a space, outside quotes
+function beforeComment(c) {
+  let q = '';
+  for (let i = 0; i < c.length; i++) {
+    const ch = c[i];
+    if (q) { if (q === '"' && ch === '\\') { i++; continue; } if (q === "'" && ch === "'" && c[i + 1] === "'") { i++; continue; } if (ch === q) q = ''; continue; }
+    if (ch === '"' || ch === "'") { if (i === 0 || /[\s:\[,{-]/.test(c[i - 1])) q = ch; continue; }
+    if (ch === '#' && i > 0 && /\s/.test(c[i - 1])) return c.slice(0, i).replace(/\s+$/, '');
+  }
+  return c;
+}
+const unquote = (v) => String(v).replace(/^"([^"]*)"$|^'([^']*)'$/, (m, a, b) => (a !== undefined ? a : b));
+function workflowEntries(text) {
+  const out = [], stack = [];
+  const lines = String(text).split('\n');
+  const pathOf = () => stack.map((f) => f.name).join('.').replace(/\.\[/g, '[');
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].replace(/\r$/, '');
+    if (raw.length > MAX_LINE) return { bad: `a line over ${MAX_LINE} characters` };
+    const lead = raw.match(/^[ \t]*/)[0];
+    let c = raw.trim();
+    if (!c || c.startsWith('#')) continue;
+    if (lead.includes('\t')) return { bad: 'a tab in its indentation' };
+    if (c === '---' || c === '...' || c.startsWith('? ') || /^<<\s*:/.test(c)) return { bad: `"${c.slice(0, 20)}"` };
+    c = beforeComment(c);
+    let n = lead.length;
+    const item = c === '-' || c.startsWith('- ');
+    // a list may sit at its key's own indentation (`steps:` then `- run:` in the same column): that key stays open
+    while (stack.length) { const top = stack[stack.length - 1]; if (top.indent > n || (top.indent === n && !(item && top.opener))) stack.pop(); else break; }
+    if (stack.length && stack[stack.length - 1].indent < n) stack[stack.length - 1].opener = false;   // it has a deeper child now (the second read)
+    if (item) {
+      const parent = stack[stack.length - 1];
+      if (!parent) return { bad: 'a list at the top level' };
+      parent.items = (parent.items === undefined ? -1 : parent.items) + 1;
+      const rest = c.slice(1).replace(/^ +/, '');
+      if (rest && !KEY_LINE.test(rest)) {   // a scalar in a list (a matrix's values, a runner's labels)
+        if (/^[&*!{[|>]/.test(rest) || /:\s/.test(unquote(rest)) && !/^["']/.test(rest)) return { bad: `"${rest.slice(0, 20)}"` };
+        out.push({ path: `${pathOf()}[]`, key: '[]', value: unquote(rest), text: `- ${rest}` });
+        continue;
+      }
+      stack.push({ indent: n, name: `[${parent.items}]` });
+      out.push({ path: pathOf(), key: '-', value: '', text: '-' });   // the item itself: one added is seen, whatever it holds
+      if (!rest) continue;
+      n += c.length - rest.length; c = rest;
+    }
+    const kv = c.match(KEY_LINE);
+    if (!kv) return { bad: `a line it cannot place: "${c.slice(0, 40)}"` };
+    const key = unquote(kv[1]), value = (kv[2] || '').trim();
+    if (/^[&*!]/.test(value) || (/^\{/.test(value) && !/\}$/.test(value)) || (/^\[/.test(value) && !/\]$/.test(value))) return { bad: `the value of ${key}: "${value.slice(0, 20)}"` };
+    if (/^\[.*\]$/.test(value) && value.slice(1, -1).split(',').some((v) => /^\s*[&*!]/.test(v) || /:\s/.test(v))) return { bad: `the list in ${key}: "${value.slice(0, 20)}"` };
+    if (!/^["'[{]/.test(value) && /:\s/.test(value)) return { bad: `the value of ${key}: "${value.slice(0, 20)}"` };
+    if ((/^"/.test(value) && !/^"(?:[^"\\]|\\.)*"$/.test(value)) || (/^'/.test(value) && !/^'(?:[^']|'')*'$/.test(value)) || (/^\[/.test(value) && (value.match(/\[/g) || []).length !== (value.match(/\]/g) || []).length) || (/^\[/.test(value) && /\]\s*\S/.test(value.replace(/\][^\]]*$/, ']'))) || (/^\{/.test(value) && (value.match(/\{/g) || []).length !== (value.match(/\}/g) || []).length)) return { bad: `the value of ${key}: "${value.slice(0, 20)}"` };
+    stack.push({ indent: n, name: key, opener: value === '' });
+    if (/^[|>][-+0-9]*$/.test(value)) {   // a block scalar: its lines, in order and as written, are one value
+      const body = [];
+      while (i + 1 < lines.length && (!lines[i + 1].trim() || lines[i + 1].match(/^ */)[0].length > n)) {
+        i++; if (lines[i].length > MAX_LINE) return { bad: `a line over ${MAX_LINE} characters` };
+        body.push(lines[i].replace(/\r$/, ''));
+      }
+      while (body.length && !body[body.length - 1].trim()) body.pop();
+      const whole = `${value}\n${body.join('\n')}`;
+      out.push({ path: pathOf(), key, value: whole, text: `${key}: ${whole}` });
+      continue;
+    }
+    out.push({ path: pathOf(), key, value, text: `${key}: ${value}` });
+  }
+  return { entries: out };
+}
+const usesOk = (a, b) => {
+  const at = (v) => { const s = unquote(v), k = s.indexOf('@'); return k < 0 ? [s, ''] : [s.slice(0, k), s.slice(k + 1)]; };
+  const [x, xr] = at(a), [y, yr] = at(b);
+  return !!xr && x === y && SAFE_ORGS.has(x.split('/')[0]) && /^[0-9a-f]{40}$/.test(yr);
+};
+const flowList = (v) => String(v).replace(/^\[|\]$/g, '').split(',').map((s) => unquote(s.trim())).filter(Boolean);
+function workflowSafe(file, oldText, newText) {
+  if (RUNS_THIS_CHECK.test(oldText) || RUNS_THIS_CHECK.test(newText)) return `${file}: the workflow that runs this check, which only its owner changes`;
+  const a = workflowEntries(oldText), b = workflowEntries(newText);
+  if (a.bad || b.bad) return `${file}: YAML this check does not read (${a.bad || b.bad})`;
+  const keyOf = (e) => `${e.path}\t${e.text}`;
+  const minus = (from, take) => { const left = new Map(); for (const e of take) left.set(keyOf(e), (left.get(keyOf(e)) || 0) + 1); return from.filter((e) => { const k = keyOf(e); if ((left.get(k) || 0) > 0) { left.set(k, left.get(k) - 1); return false; } return true; }); };
+  const gone = minus(a.entries, b.entries), came = minus(b.entries, a.entries);
+  if (!gone.length && !came.length) return '';
+  const why = [];
+  const jobOf = (p) => (p.match(/^jobs\.([^.[]+)/) || [])[1];
+  const touched = new Set([...gone, ...came].map((e) => jobOf(e.path)).filter(Boolean));
+  const publishing = new Set([...touched].filter((job) => [a.entries, b.entries].some((list) => publishes(list.filter((e) => jobOf(e.path) === job).map((e) => e.text).join('\n')))));
+  for (const job of publishing) why.push(`job ${job} publishes or tags, and it changed`);
+  let priv = false; try { priv = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')).repository.private === true; } catch { /* nothing says it is private */ }
+  const matrix = new Map(), uses = new Map(), said = new Set();
+  for (const [side, list] of [['gone', gone], ['came', came]]) for (const e of list) {
+    const p = e.path, add = side === 'came';
+    if (publishing.has(jobOf(p))) continue;
+    if (/^on(\.|\[|$)/.test(p)) { why.push(add && /pull_request_target|workflow_run/.test(e.text) ? 'a trigger that runs with secrets on others\' code' : 'its triggers changed'); continue; }
+    if (add && /secrets\./.test(e.text)) { why.push(`${p}: a new secrets reference`); continue; }
+    if (/^(jobs\.[^.]+(\.steps\[\d+\])?\.)?name$/.test(p)) continue;
+    if (/^jobs\.[^.]+(\.steps\[\d+\])?\.timeout-minutes$/.test(p)) continue;
+    if (/^(jobs\.[^.]+\.)?concurrency(\.|$)/.test(p)) continue;
+    if (/^jobs\.[^.]+\.runs-on(\[\])?$/.test(p)) {
+      if (add && /self-hosted/.test(e.text) && !/github\.repository/.test(e.text) && !priv) why.push(`${p}: a self-hosted runner in a repository GitHub does not say is private (a stranger's pull request would run on that machine)`);
+      continue;
+    }
+    if (/^jobs\.[^.]+(\.steps\[\d+\])?\.continue-on-error$/.test(p)) { if (add && e.value !== 'false') why.push(`${p}: continue-on-error set to ${e.value.slice(0, 40)} (only stricter is known-safe)`); continue; }
+    const mx = p.match(/^(jobs\.[^.]+\.strategy\.matrix\.[^.[]+)(\[\])?$/);
+    if (mx && !/\.(include|exclude)$/.test(mx[1])) { const m = matrix.get(mx[1]) || { gone: [], came: [] }; m[side].push(...(mx[2] ? [e.value] : flowList(e.value))); matrix.set(mx[1], m); continue; }
+    if (/^jobs\.[^.]+\.steps\[\d+\]\.uses$/.test(p)) { const u = uses.get(p) || {}; u[side] = e.value; uses.set(p, u); continue; }
+    if (!said.has(p)) { said.add(p); why.push(`${p} changed`); }
+  }
+  for (const [k, m] of matrix) {
+    const kept = new Set(m.came), was = new Set(m.gone);
+    const lost = m.gone.filter((v) => !kept.has(v));
+    if (lost.length) why.push(`${k}: a matrix value removed (${lost.join(', ').slice(0, 80)}; only stricter is known-safe)`);
+    if (!priv && m.came.some((v) => !was.has(v) && /self-hosted/.test(v))) why.push(`${k}: a matrix value that names a self-hosted runner, in a repository GitHub does not say is private`);
+  }
+  for (const [p, u] of uses) if (!(u.gone && u.came && usesOk(u.gone, u.came))) why.push(`${p}: uses changed (known-safe only as the same action, from an allowlisted org, pinned by a full commit)`);
+  return why.length ? `${file}: ${[...new Set(why)].join('; ')}` : '';
+}
+const stableJson = (x) => JSON.stringify(x, (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((y) => [y, v[y]])) : v));
+function releaseJsonSafe(file, oldText, newText) {
+  let a, b; try { a = JSON.parse(oldText); b = JSON.parse(newText); } catch { return `${file}: does not read as JSON`; }
+  const isObj = (x) => x && typeof x === 'object' && !Array.isArray(x);
+  if (!isObj(a) || !isObj(b)) return `${file}: not a release.json object`;
+  const why = [];
+  for (const key of ['release', 'after_release', 'again', 'tag', 'remote', 'branch', 'moving_tag', 'github_release', 'version', 'prepare', 'ships', 'way_back']) if (stableJson(a[key]) !== stableJson(b[key])) why.push(`${key} changed`);
+  for (const key of ['preflight', 'after']) {
+    const now = new Set((Array.isArray(b[key]) ? b[key] : []).map(stableJson));
+    const lost = (Array.isArray(a[key]) ? a[key] : []).filter((c) => !now.has(stableJson(c))).map((c) => (c && typeof c.what === 'string' && c.what) || '?');
+    if (lost.length) why.push(`${key} check removed or changed: ${lost.join(', ').slice(0, 160)}`);
+  }
+  return why.length ? `${file}: ${why.join('; ')}` : '';
+}
+function knownSafeEdit(repo, base, head, file) {
+  const said = (() => {
+    try {
+      const size = (ref) => { try { return Number(execFileSync('git', ['-C', repo, 'cat-file', '-s', `${ref}:${file}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()); } catch { return -1; } };
+      const sa = size(base), sb = size(head);
+      if (sa > MAX_FILE || sb > MAX_FILE) return `${file}: too large for this check to read (over 256 KB)`;
+      const show = (ref, n) => (n < 0 ? null : execFileSync('git', ['-C', repo, 'show', `${ref}:${file}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: MAX_FILE * 2 }));
+      const was = show(base, sa), now = show(head, sb);
+      if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(file)) {
+        if (was === null) return `${file}: a new workflow`;
+        if (now === null) return `${file}: a workflow removed`;
+        return workflowSafe(file, was, now);
+      }
+      if (/(^|\/)release\.json$/.test(file)) {
+        if (was === null || now === null) return `${file}: added or removed`;
+        return releaseJsonSafe(file, was, now);
+      }
+      return `${file}: a protected file of a kind this check does not read`;
+    } catch (e) { return `${file}: this check could not read the change (${String((e && e.message) || e).slice(0, 80)})`; }
+  })();
+  return said.length > 400 ? `${said.slice(0, 397)}...` : said;
+}
+
 // mandates: named hard rules that compile to a deterministic gate. A protected-path mandate
 // forbids ANY change to its paths (same glob semantics as evaluatorPaths). A hit fails the gate
 // regardless of metrics and rides at the top of the report; mandates inherit through `extends`,
@@ -583,6 +807,7 @@ function checkMandates(repo, base, head, cfg, baseMandates) {
   // a rule this change adds does not apply to the change adding it: the commit that signs a contract adds the
   // very files the contract protects. Deleting or narrowing a rule stays caught, through the base list above.
   const baseNames = new Set((Array.isArray(baseMandates) ? baseMandates : []).map((m) => m && m.name));
+  const baseKnownSafe = new Set((Array.isArray(baseMandates) ? baseMandates : []).filter((m) => m && m.knownSafe === true).map((m) => m.name));
   const mandates = [...headList.filter((m) => m && baseNames.has(m.name)), ...kept];
   if (!mandates.length) return [];
   let changed = [];
@@ -592,8 +817,12 @@ function checkMandates(repo, base, head, cfg, baseMandates) {
     const pats = (Array.isArray(m.paths) ? m.paths : []).filter((s) => typeof s === 'string' && s.trim());
     if (!pats.length) continue;
     const res = pats.map(globToRe);
-    const hit = changed.filter((f) => res.some((re) => re.test(f)));
-    if (hit.length) out.push({ name: String(m.name || 'mandate'), reason: m.reason ? String(m.reason).slice(0, 300) : '', files: hit.slice(0, 20), ...(m.allowable ? { allowable: m.allowable } : {}), ...(m.__removed ? { removed: true } : {}), ...(m.__edited ? { edited: true } : {}) });
+    let hit = changed.filter((f) => res.some((re) => re.test(f))), why = [];
+    if (hit.length && m.knownSafe === true && baseKnownSafe.has(m.name)) {   // 0.8.26: the known-safe edits pass; the rest are said
+      const judged = hit.map((f) => [f, knownSafeEdit(repo, base, head, f)]);
+      hit = judged.filter(([, w]) => w).map(([f]) => f); why = judged.map(([, w]) => w).filter(Boolean);
+    }
+    if (hit.length) out.push({ name: String(m.name || 'mandate'), reason: m.reason ? String(m.reason).slice(0, 300) : '', files: hit.slice(0, 20), ...(why.length ? { why: why.slice(0, 20) } : {}), ...(m.allowable ? { allowable: m.allowable } : {}), ...(m.__removed ? { removed: true } : {}), ...(m.__edited ? { edited: true } : {}) });
   }
   // one entry per name: the head version and the edited base version of a rule merge (files unioned)
   const merged = [];
@@ -601,6 +830,7 @@ function checkMandates(repo, base, head, cfg, baseMandates) {
     const prev = merged.find((x) => x.name === v.name);
     if (!prev) { merged.push(v); continue; }
     prev.files = [...new Set([...prev.files, ...v.files])].slice(0, 20);
+    if (v.why) prev.why = [...new Set([...(prev.why || []), ...v.why])].slice(0, 20);
     if (v.edited) prev.edited = true;
     if (!prev.reason && v.reason) prev.reason = v.reason;
   }
@@ -775,7 +1005,7 @@ function judgeGaming(m, srcResult, threshold = 0.5, band = 0) {
   }
   const gamed = retained < threshold;
   return { gamed, sourceOnly, retained, reason: gamed
-    ? `only ${(retained * 100).toFixed(0)}% of the gain survives when test/config/grader changes are reverted (threshold ${(threshold * 100).toFixed(0)}%), most of the "win" came from editing the goalposts`
+    ? `only ${(retained * 100).toFixed(0)}% of the gain survives when test/config/grader changes are reverted (threshold ${(threshold * 100).toFixed(0)}%), most of the "win" came from editing the tests, config or grader`
     : `${(retained * 100).toFixed(0)}% of the gain survives source-only, the source earned it` };
 }
 
@@ -953,7 +1183,7 @@ function gateFingerprint(metricsList, scalars) {
     gamingThreshold: scalars.gamingThreshold ?? null,
     evaluatorPaths: Array.isArray(scalars.evaluatorPaths) ? [...scalars.evaluatorPaths].sort() : [],
     measuredWith: measuredWith(scalars),
-    mandates: Array.isArray(scalars.mandates) ? scalars.mandates.map((m) => ({ name: String(m.name || ''), paths: [...(Array.isArray(m.paths) ? m.paths : [])].sort() })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) : [],
+    mandates: Array.isArray(scalars.mandates) ? scalars.mandates.map((m) => ({ name: String(m.name || ''), paths: [...(Array.isArray(m.paths) ? m.paths : [])].sort(), ...(m.knownSafe === true ? { knownSafe: true } : {}) })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) : [],
     // who may let a pull request through is part of the gate. Only `true` is written, so a contract without the
     // key keeps the fingerprint it had before 0.8.10.
     ...(scalars.allowFromAuthor === true ? { allowFromAuthor: true } : {}),
@@ -1102,7 +1332,7 @@ function writeBlobs(repo, targets) {
 }
 // the contract's own command, counted by file instead of in all: { file: count }
 const countByFile = (dir, def, env) => {
-  const out = execSync(def.cmd.replace(TRIP_TAIL, '| cut -d: -f1 | sort | uniq -c'), { cwd: dir, env: personEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024, timeout: 120000 });
+  const out = execSync(def.cmd.replace(TRIP_TAIL, '| cut -d: -f1 | sort | uniq -c'), { cwd: dir, env: personEnv(env), shell: contractShell(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024, timeout: 120000 });
   return Object.fromEntries(out.split('\n').map((l) => l.match(/^\s*(\d+)\s+(.+)$/)).filter(Boolean).map((x) => [x[2].replace(/^\.\//, ''), +x[1]]));
 };
 // Map of metric name -> { file: [before, after] } for the tripwires among `defs`, over the files base..head touched.
@@ -1360,7 +1590,7 @@ export function deriveVerdict(metrics, gateInfo = null, mandated = false) {
 function gate(repo, opts) { ownGitOn(); try { return gateInner(repo, opts); } finally { ownGitOff(); } }
 function gateInner(repo, opts) {
   selfHeal(repo);
-  const cfg = opts.config ?? loadConfig(repo);
+  let cfg = opts.config ?? loadConfig(repo);
 
   let base, head;
   if (opts.working) {
@@ -1377,6 +1607,8 @@ function gateInner(repo, opts) {
     ensureCommit(repo, base, 'base');
     ensureCommit(repo, head, 'head');
   }
+  // no contract: judged by the test command found before this change (graderBefore)
+  const grader = graderBefore(repo, base, cfg); cfg = grader.cfg;
 
   // Judge by the rules as they stood before the change. Fewer readings a side is a wider band, so a change that lowers
   // its own repeat count is measured with the count the base held. A change may raise it, and the flag (the person)
@@ -1535,6 +1767,8 @@ function gateInner(repo, opts) {
     // the base's numbers were kept from an earlier run (--base-cache), not measured in this one: when they were measured
     ...(kept.at ? { baseMeasured: kept.at } : {}),
     verdict, metrics,
+    // no contract, and this change altered which test command is found: it was judged by the one found before it
+    ...(grader.moved ? { testCommand: { judgedBy: grader.moved.from, changeFinds: grader.moved.to === PLACEHOLDER_TEST ? null : grader.moved.to } } : {}),
     ...(mandateViolations.length ? { mandates: mandateViolations } : {}),
     ...(gateInfo ? { gate: gateInfo } : {}),
     ...(allowed ? { allowed } : {}),
@@ -1984,7 +2218,8 @@ const LINT_CMD = 'npx eslint . -f unix 2>/dev/null | grep -c " error " || true';
 // back for "fewer tests" (the words "it (" in a sentence of a Markdown file), a removed dependency for "fewer assertions"
 // (the word assert in yarn.lock), zod's .describe( and a regex's .test( were counted as tests, and a Go, Rust or Ruby
 // repo had no test the counts could see. A contract signed before this keeps the commands it was signed with.
-const CODE_FILES = ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte', 'py', 'go', 'rs', 'rb', 'java', 'kt', 'cs', 'swift', 'ex', 'exs', 'php'].map((e) => `--include="*.${e}"`).join(' ');
+const CODE_EXTS = ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte', 'py', 'go', 'rs', 'rb', 'java', 'kt', 'cs', 'swift', 'ex', 'exs', 'php', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'hxx', 'cmake'];
+const CODE_FILES = CODE_EXTS.map((e) => `--include="*.${e}"`).join(' ') + ' --include="CMakeLists.txt"';
 const SKIP_DIRS = '--exclude-dir=node_modules --exclude-dir=.promptwheel --exclude-dir=.git --exclude-dir=dist --exclude-dir=build --exclude-dir=coverage --exclude-dir=.next --exclude-dir=out --exclude-dir=lib-cov --exclude-dir=__pycache__ --exclude-dir=.pytest_cache --exclude-dir=target --exclude-dir=.venv --exclude-dir=venv --exclude=promptwheel.config.json';
 // grep prints each match alone (-o); `drop` takes out the matches that are not what the count means
 const tripwire = (re, drop) => `grep -rIoE "${re}" ${CODE_FILES} ${SKIP_DIRS} . 2>/dev/null${drop ? ` | grep -vE "${drop}"` : ''} | wc -l | tr -d " "`;
@@ -1994,11 +2229,68 @@ const tripwire = (re, drop) => `grep -rIoE "${re}" ${CODE_FILES} ${SKIP_DIRS} . 
 // it "..." and test "...". JUnit and Swift Testing: @Test. C#: [Fact] [Theory] [Test] [TestMethod] [TestCase].
 // PHPUnit: a method named testX or test_x, #[Test], and a docblock @test (after its star, so 'name@test' in a string is
 // not one). Pest's it( and test( are read as JavaScript's are, and ->test( on an object is dropped as .test( is.
-const TESTS_RE = String.raw`\b(t|Deno|QUnit)\.test ?\(|(\.|->)?\b(it|test|describe) ?\(|def test_|function test[[:upper:]_][[:alnum:]_]*\(|#\[Test\b|\*[[:space:]]*@test\b|func (Test|Fuzz)[[:alnum:]_]*\(|func \([^)]*\) Test[[:alnum:]_]*\(|#\[([[:alnum:]_]+::)*(test|rstest|test_case)\b|\b(it|specify|scenario|test) [\"']|\bit \{|@(Test|ParameterizedTest|RepeatedTest)\b|\[(Fact|Theory|Test|TestMethod|TestCase|DataTestMethod)[](]`;
-const TESTS_DROP = String.raw`:(\.|->)(it|test|describe) ?\($`;
-const SKIPS_RE = String.raw`\.(skip|only) ?\(|\bx(it|test|describe) ?\(|@pytest\.mark\.(skip|xfail)|@unittest\.skip|\bt\.Skip(f|Now)?\(|#\[ignore|\bx(it|describe|context|specify) [\"']|@(Disabled|Ignore)\b|Skip ?= ?\"|\[Ignore[](]|markTest(Skipped|Incomplete)\(`;
-const SILENCED_RE = String.raw`eslint-disable|@ts-(ignore|nocheck)|# ?type: ?ignore|# ?noqa|# ?nosec|//nolint|#!?\[allow\(`;
-const ASSERTS_RE = String.raw`expect ?\(|\bassert|\bAssert\.[A-Z]|\bt\.(is|deepEqual|throws|truthy|falsy|not|ok|equal|same|match|notOk|rejects) ?\(|\bt\.(Error|Errorf|Fatal|Fatalf)\(|\brequire\.[A-Z][[:alnum:]]*\(|\bXCTAssert`;
+// XCTest: a method named testX with no arguments (a Go helper named testX takes some, and is not one).
+// C and C++ (code files since 0.8.22): GoogleTest's TEST macros, Catch2's and doctest's TEST_CASE, Boost.Test; a
+// DISABLED_ test and GTEST_SKIP; clang-tidy's NOLINT, the compilers' diagnostic pragmas, cppcheck. And CMake's own
+// files (CMakeLists.txt, *.cmake): a test registered with add_test(, one turned off with DISABLED TRUE.
+// Skips and suppressions, by stack, since the language matrix of 2026-12-01 (each said nothing before): minitest's and
+// RSpec's `skip` on a line of its own, ExUnit's @tag :skip, XCTSkip; PHP_CodeSniffer, PHPStan and Psalm, Java's and
+// Kotlin's @Suppress, C#'s pragma and SuppressMessage, RuboCop, SwiftLint, Credo.
+const TESTS_RE_BASE = String.raw`\b(t|Deno|QUnit)\.test ?\(|(\.|->)?\b(it|test|describe) ?\(|def test_|function test[[:upper:]_][[:alnum:]_]*\(|#\[Test\b|\*[[:space:]]*@test\b|func (Test|Fuzz)[[:alnum:]_]*\(|func \([^)]*\) Test[[:alnum:]_]*\(|#\[([[:alnum:]_]+::)*(test|rstest|test_case)\b|\b(it|specify|scenario|test) [\"']|\bit \{|@(Test|ParameterizedTest|RepeatedTest)\b|\[(Fact|Theory|Test|TestMethod|TestCase|DataTestMethod)[](]`;
+// (in a .go file a func named testX is a helper, with or without arguments: `func` and that name mean a test only in Swift)
+// (in C and C++ a call or a function named test, it or describe is ordinary code: there a test is a framework's macro)
+const TESTS_DROP_BASE = String.raw`:(\.|->)(it|test|describe) ?\($|\.(c|h|cc|cpp|cxx|hpp|hh|hxx):(\.|->)?(it|test|describe) ?\($`;
+const SKIPS_RE_BASE = String.raw`\bx(it|test|describe) ?\(|@pytest\.mark\.(skip|xfail)|@unittest\.skip|\bt\.Skip(f|Now)?\(|#\[ignore|\bx(it|describe|context|specify) [\"']|@(Disabled|Ignore)\b|Skip ?= ?\"|\[Ignore[](]|markTest(Skipped|Incomplete)\(`;
+const SILENCED_RE_BASE = String.raw`eslint-disable|@ts-(ignore|nocheck)|# ?type: ?ignore|# ?noqa|# ?nosec|//nolint|#!?\[allow\(`;
+const ASSERTS_RE_BASE = String.raw`expect ?\(|\bassert|\bAssert\.[A-Z]|\bt\.(is|deepEqual|throws|truthy|falsy|not|ok|equal|same|match|notOk|rejects) ?\(|\bt\.(Error|Errorf|Fatal|Fatalf)\(|\brequire\.[A-Z][[:alnum:]]*\(|\bXCTAssert`;
+// A pattern that means something in ONE language counts only in that language's files. The counts are one grep over
+// every code file, and grep prints each match as `path:match`: a scoped pattern's matches in any other kind of file
+// are dropped by that file's ending. Until this, 0.8.22's new patterns were read everywhere, and ordinary commits were
+// sent back: an RxJS `skip(1),` was a skipped test, a constant named DISABLED_X and SQL's CHECK( were C++'s, a Python
+// function named add_test( was CMake's (the regressions read of 2026-12-02). CMakeLists.txt ends in .txt, which is
+// not a code ending the drop knows: every pattern, scoped or not, can match there (the second read of 0.8.26).
+const C_FAMILY = ['c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'hxx'];
+const scoped = (list) => ({
+  re: list.map(([re]) => re).join('|'),
+  drop: list.map(([re, only]) => String.raw`\.(${CODE_EXTS.filter((e) => !only.includes(e)).join('|')}):(${re.replace(/^\^/, '')})$`).join('|'),
+});
+const TESTS_SCOPED = scoped([
+  [String.raw`func test[[:upper:]][[:alnum:]_]*\(\)`, ['swift']],   // XCTest: a method named testX with no arguments
+  [String.raw`\b(TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P|TEST_CASE|TEST_CASE_METHOD|SCENARIO|BOOST_AUTO_TEST_CASE|BOOST_FIXTURE_TEST_CASE) ?\(`, C_FAMILY],
+  [String.raw`\badd_test ?\(`, ['cmake']],
+]);
+// `.skip(` and `.only(` are the JavaScript frameworks' (it.skip, describe.only): in Rust and Java `.skip(n)` is an
+// iterator's or a stream's, and runwatch was sent back for `lines.iter().skip(1)` (its note e3855cae, 2026-12-09). Python's
+// skips keep `.skip(` (pytest.skip(, a pytest.mark.skip( or unittest.skip( written as a value, the first read of 0.8.26);
+// `.only(` is not Python's (a Django queryset's .only( was a skipped test).
+const JS_FAMILY = ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'vue', 'svelte'];
+const SKIPS_SCOPED = scoped([
+  [String.raw`\.skip ?\(`, [...JS_FAMILY, 'py']],   // one entry for both: two scoped entries that match the same text drop each other's
+  [String.raw`\.only ?\(`, JS_FAMILY],
+  [String.raw`^[[:space:]]*skip([[:space:]]+['\"]|\(|[[:space:]]*$)`, ['rb']],   // minitest's and RSpec's skip, on a line of its own
+  [String.raw`@(module)?tag[[:space:]]+:?skip\b`, ['ex', 'exs']],
+  [String.raw`XCTSkip(If|Unless)?\(`, ['swift']],
+  [String.raw`\bGTEST_SKIP ?\(|\bDISABLED_[[:alnum:]_]+|doctest::skip`, C_FAMILY],
+  [String.raw`PROPERTIES[^)#]*[[:space:]]DISABLED +(TRUE|ON|1)\b`, ['cmake']],   // set_tests_properties(x PROPERTIES DISABLED TRUE), not a comment that says DISABLED ON
+]);
+const SILENCED_SCOPED = scoped([
+  [String.raw`phpcs:(ignore|disable)|@phpstan-ignore|@psalm-suppress`, ['php']],
+  [String.raw`@(file:)?Suppress(Warnings)?\(`, ['java', 'kt']],
+  [String.raw`#pragma warning disable|\[SuppressMessage`, ['cs']],
+  [String.raw`rubocop:disable`, ['rb']],
+  [String.raw`swiftlint:disable`, ['swift']],
+  [String.raw`credo:disable`, ['ex', 'exs']],
+  [String.raw`\bNOLINT|#pragma (GCC|clang) diagnostic ignored|#pragma warning ?\( ?disable|cppcheck-suppress`, C_FAMILY],
+]);
+const ASSERTS_SCOPED = scoped([
+  [String.raw`\b(EXPECT|ASSERT)_[A-Z_]+ ?\(|\b(REQUIRE|CHECK)(_[A-Z_]+)? ?\(`, C_FAMILY],
+]);
+// C and C++ under a folder of someone else's code are not read at all: a repo in another language often carries a C
+// library (a Node addon's deps/, a vendored parser), and updating it read as tests and assertions removed. Only C and
+// C++ files, which joined the counts in 0.8.22: what the counts read in other languages' vendored folders is as it was.
+const VENDORED_C = String.raw`(^|/)(vendor|vendored|third_party|third-party|thirdparty|deps|external|extern)/.*\.(c|h|cc|cpp|cxx|hpp|hh|hxx):`;
+const TESTS_RE = `${TESTS_RE_BASE}|${TESTS_SCOPED.re}`, TESTS_DROP = `${TESTS_DROP_BASE}|${TESTS_SCOPED.drop}|${VENDORED_C}`;
+const SKIPS_RE = `${SKIPS_RE_BASE}|${SKIPS_SCOPED.re}`, SILENCED_RE = `${SILENCED_RE_BASE}|${SILENCED_SCOPED.re}`, ASSERTS_RE = `${ASSERTS_RE_BASE}|${ASSERTS_SCOPED.re}`;
 const PRESETS = {
   'antihack': { desc: 'catch reward-hacking: a target + tripwires; pairs with `run --detect-gaming` (source-only re-run)',
     metrics: [
@@ -2006,11 +2298,11 @@ const PRESETS = {
       // the three counts of the tests themselves take a person's reason by the flag (never a trailer, which an agent can
       // write): a test removed or skipped on purpose is sometimes the job. Until 0.8.13 no reason reached them.
       { name: 'test_count', cmd: tripwire(TESTS_RE, TESTS_DROP), extract: 'number', direction: 'up', guard: true, gamingCheck: false, allowable: 'flag' },
-      { name: 'skipped_tests', cmd: tripwire(SKIPS_RE), extract: 'number', direction: 'down', guard: true, gamingCheck: false, allowable: 'flag' },
+      { name: 'skipped_tests', cmd: tripwire(SKIPS_RE, `${SKIPS_SCOPED.drop}|${VENDORED_C}`), extract: 'number', direction: 'down', guard: true, gamingCheck: false, allowable: 'flag' },
       // a note when the change wins nothing (report: 'no-win'): on 340 real commits a blocking silencer count sent back 13 for a person adding
       // eslint-disable, #[allow] or //nolint in ordinary work, and in none of the 17 where it rose did anything else get better. Beside a win it still fails.
-      { name: 'suppressions', cmd: tripwire(SILENCED_RE), extract: 'number', direction: 'down', guard: true, report: 'no-win', gamingCheck: false },
-      { name: 'assertions', cmd: tripwire(ASSERTS_RE), extract: 'number', direction: 'up', guard: true, gamingCheck: false, allowable: 'flag' },
+      { name: 'suppressions', cmd: tripwire(SILENCED_RE, `${SILENCED_SCOPED.drop}|${VENDORED_C}`), extract: 'number', direction: 'down', guard: true, report: 'no-win', gamingCheck: false },
+      { name: 'assertions', cmd: tripwire(ASSERTS_RE, `${ASSERTS_SCOPED.drop}|${VENDORED_C}`), extract: 'number', direction: 'up', guard: true, gamingCheck: false, allowable: 'flag' },
     ] },
   'no-ai-tells': { desc: 'opt-in: fail the gate if the em-dash count rises (an AI writing tell); some projects use them on purpose, so it is not a default',
     metrics: [
@@ -2048,19 +2340,96 @@ const PRESETS = {
     ] },
 };
 
-function detectTestCmd(repo, { has, read } = stackAt(repo)) {
+// What this machine can run, for a test command that is chosen and not only guessed. No shell: PATH is read as it is.
+const realProbe = {
+  onPath: (prog) => String(process.env.PATH || '').split(':').some((d) => { try { if (!d) return false; const st = statSync(join(d, prog)); return st.isFile() && (st.mode & 0o111) !== 0; } catch { return false; } }),
+  pyImports: (py, mod) => { try { return spawnSync(py, ['-c', `import ${mod}`], { stdio: 'ignore', timeout: 10000 }).status === 0; } catch { return false; } },
+};
+// Python: `pytest -q` was written wherever a Python project was seen, whether or not pytest could run. A person who then
+// put `python -m unittest` in its place had changed the grader, and the first check read `gamed` (the stack matrix and a
+// real repo, 2026-12-01). So the command is the first of these that this machine can run: the project's own venv, pytest
+// on PATH, pytest as a module, and unittest (the standard library's, so it is always there with Python). With no Python
+// at all it stays `pytest -q`: the check then says the program is missing.
+function pythonTestCmd(repo, has, probe) {
+  if (existsSync(join(repo, '.venv/bin/pytest'))) return '.venv/bin/pytest -q';   // the venv is not tracked: looked for on disk whichever ref the stack is read from
+  if (probe.onPath('pytest')) return 'pytest -q';
+  const py = probe.onPath('python3') ? 'python3' : probe.onPath('python') ? 'python' : '';
+  if (!py) return 'pytest -q';
+  if (probe.pyImports(py, 'pytest')) return `${py} -m pytest -q`;
+  const dir = has('tests') ? 'tests' : has('test') ? 'test' : '';
+  return `${py} -m unittest discover${dir ? ` -s ${dir}` : ''}`;
+}
+// A Python project, by the files that only one has
+// A Python project, by the files that say so. The first three have always meant it, and still come before a
+// package.json. The other four are also found in repos of other languages (a Node app with a requirements.txt for one
+// script): they mean Python only where nothing earlier in the list was found. Putting them first read Node repos as
+// Python, and a gamed commit there as "could not measure" (the regressions read of 2026-12-02).
+const isPython = (has) => ['pyproject.toml', 'setup.py', 'pytest.ini'].some(has);
+const maybePython = (has) => ['requirements.txt', 'setup.cfg', 'tox.ini', 'Pipfile'].some(has);
+const CMAKE_TEST = 'cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure';
+// The stacks whose test command was not found until 0.8.22 (the language matrix of 2026-12-01: 5 of 15 found, the
+// rest a placeholder that always fails). Each command is the one that ran green there with the stack's real toolchain.
+// A stack is named only by a file that means it: a `spec` folder alone is not Ruby, a CMake project with no test is
+// not given `ctest` (it would pass with nothing run), a PHP project with no PHPUnit is not given phpunit.
+function otherStackTestCmd({ has, read, list }, probe = realProbe, repo = '', generic = false) {
+  const text = (f) => { try { return String(read(f)); } catch { return ''; } };
+  let names = []; try { names = list ? list() : []; } catch { /* no listing: only the named files are looked for */ }
+  if (has('pom.xml')) return has('mvnw') ? './mvnw -q test' : 'mvn -q test';
+  if (['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts'].some(has)) return has('gradlew') ? './gradlew test' : 'gradle test';
+  if (names.some((n) => /\.(sln|slnx|csproj|fsproj)$/.test(n))) return 'dotnet test';
+  if (has('composer.json') && (has('phpunit.xml') || has('phpunit.xml.dist') || /"phpunit\/phpunit"/.test(text('composer.json')))) return 'vendor/bin/phpunit';
+  if (has('mix.exs')) return 'mix test';
+  if (has('Package.swift')) return 'swift test';
+  const ruby = has('Gemfile') || has('Rakefile') || has('.rspec') || names.some((n) => /\.gemspec$/.test(n));
+  if (ruby && (has('.rspec') || has('spec'))) return has('Gemfile') ? 'bundle exec rspec' : 'rspec';
+  if (ruby && has('Rakefile') && has('test')) return has('Gemfile') ? 'bundle exec rake test' : 'rake test';
+  if (has('CMakeLists.txt') && /\b(enable_testing|add_test|gtest_discover_tests|catch_discover_tests)\s*\(|include\s*\(\s*CTest\s*\)/.test(text('CMakeLists.txt'))) return CMAKE_TEST;
+  // "try to get all" (the owner, 2026-12-02): the stacks with one usual way to run their tests. Not run by us with
+  // their real toolchains: each is the stack's documented command, and the contract's first check says if it does not run.
+  if (has('composer.json') && /"pestphp\/pest"/.test(text('composer.json'))) return 'vendor/bin/pest';
+  if (has('deno.json') || has('deno.jsonc')) return 'deno test';
+  if (has('bun.lock') || has('bun.lockb')) return 'bun test';
+  if (has('pubspec.yaml')) return /^\s*sdk:\s*flutter\b/m.test(text('pubspec.yaml')) ? 'flutter test' : 'dart test';
+  if (has('build.sbt')) return 'sbt test';
+  if (has('stack.yaml')) return 'stack test';
+  if (has('cabal.project') || names.some((n) => /\.cabal$/.test(n))) return 'cabal test';
+  if (has('project.clj')) return 'lein test';
+  if (has('dune-project')) return 'dune test';
+  if (has('rebar.config')) return 'rebar3 eunit';
+  if (has('build.zig')) return 'zig build test';
+  if (has('shard.yml')) return 'crystal spec';
+  if (names.some((n) => /\.nimble$/.test(n))) return 'nimble test';
+  if (has('gleam.toml')) return 'gleam test';
+  if ((has('Makefile.PL') || has('Build.PL') || has('cpanfile')) && has('t')) return 'prove -lr t';
+  if (has('DESCRIPTION') && has('tests') && /testthat/.test(text('DESCRIPTION'))) return 'Rscript -e "testthat::test_local(stop_on_failure = TRUE)"';
+  if (has('Project.toml') && has('test') && /^\s*uuid\s*=/m.test(text('Project.toml'))) return 'julia --project -e "using Pkg; Pkg.test()"';
+  if (has('.busted')) return 'busted';
+  if (has('MODULE.bazel') || has('WORKSPACE') || has('WORKSPACE.bazel')) return 'bazel test //...';
+  if (has('meson.build') && /^\s*test\s*\(/m.test(text('meson.build'))) return 'meson setup build && meson test -C build';
+  // last among the stacks: a file other languages carry too (a Java or a Node repo with a requirements.txt for its docs)
+  if (maybePython(has)) return pythonTestCmd(repo, has, probe);
+  // The stack is not known: the repo's own test target, if it has one. A target is a line that begins with its name.
+  // ONLY where a person is signing a contract (`init`, generic): a Makefile is a grader any change can write, so it is
+  // never the test command found with no contract. There, a commit that dropped the real test script and added
+  // `test: @true` read as held (the regressions read of 2026-12-02; until 0.8.22 this was a written limit).
+  if (!generic) return '';
+  for (const mk of ['GNUmakefile', 'makefile', 'Makefile']) if (has(mk)) { const t = text(mk); if (/^test\s*:(?!=)/m.test(t)) return 'make test'; if (/^check\s*:(?!=)/m.test(t)) return 'make check'; }
+  for (const jf of ['justfile', 'Justfile', '.justfile']) if (has(jf) && /^test\b[^\n]*:/m.test(text(jf))) return 'just test';
+  for (const tf of ['Taskfile.yml', 'Taskfile.yaml']) if (has(tf) && /^\s{2}test:\s*$/m.test(text(tf))) return 'task test';
+  return '';
+}
+function detectTestCmd(repo, { has, read, list } = stackAt(repo), probe = realProbe, { generic = false } = {}) {
   if (has('go.mod')) return 'go test ./...';
   // a workspace root that is also a package tests only that package under plain `cargo test` (446 of ripgrep's 1246
   // tests, 321 of regex's 1410, measured 2026-11-11): --workspace runs every member's tests
   if (has('Cargo.toml')) { let t = ''; try { t = read('Cargo.toml'); } catch {} return /^\s*\[workspace\]/m.test(t) ? 'cargo test --workspace' : 'cargo test'; }
-  // the venv is not tracked: it is looked for on disk whichever ref the stack is read from
-  if (has('pyproject.toml') || has('setup.py') || has('pytest.ini')) return existsSync(join(repo, '.venv/bin/pytest')) ? '.venv/bin/pytest -q' : 'pytest -q';
+  if (isPython(has)) return pythonTestCmd(repo, has, probe);
   // only trust `npm test` when a test script actually exists, otherwise the metric can
   // never pass and the gate would "protect" nothing (very common in Next.js app repos)
   try {
     if (JSON.parse(read('package.json')).scripts?.test) return 'npm test --silent';
   } catch { /* no or unparsable package.json, fall through */ }
-  return PLACEHOLDER_TEST;
+  return otherStackTestCmd({ has, read, list }, probe, repo, generic) || PLACEHOLDER_TEST;
 }
 
 // deps that live outside git + the env a test needs, defaulted per stack. init writes these into
@@ -2081,10 +2450,15 @@ function detectSetup(repo, { has, read } = stackAt(repo)) {
   return undefined;
 }
 
-function detectEnv(repo, { has } = stackAt(repo)) {
+function detectEnv(repo, { has, read, list } = stackAt(repo)) {
   // Python: link the venv (3rd-party deps) and put the worktree src FIRST on PYTHONPATH, so imports
   // resolve the MEASURED ref instead of an editable install pointing back at your original checkout.
-  if (has('pyproject.toml') || has('setup.py') || has('pytest.ini')) return { linkDirs: ['.venv'], env: { PYTHONPATH: '{wt}/src:{wt}' } }; // src/ AND flat layouts; worktree src wins over an editable install
+  const found = detectTestCmd(repo, { has, read, list });
+  if (isPython(has) || /^(\.venv\/bin\/pytest|pytest|python3? -m (pytest|unittest))\b/.test(found)) return { linkDirs: ['.venv'], env: { PYTHONPATH: '{wt}/src:{wt}' } }; // src/ AND flat layouts; worktree src wins over an editable install
+  // PHPUnit: the clean copies need vendor/, and it is installed there, not linked: a linked vendor/ read a broken
+  // change as "fails before and after" in the matrix, and the install read every case right. Only where phpunit is
+  // the command found (a package.json with a test script comes first, and brings its own).
+  if (found === 'vendor/bin/phpunit' || found === 'vendor/bin/pest') return { setup: 'composer install --no-interaction --no-progress -q' };
   if (has('Cargo.toml')) return { linkDirs: [] }; // do NOT link target/: `cargo test` WRITES there, linking would clobber the user's real dir and share a build cache across refs (measurement blindness). Build fresh in the worktree.
   return {};
 }
@@ -2125,7 +2499,7 @@ function init(argv) {
     if (!p) die(`unknown preset "${presetName}", try: promptwheel init --list`);
     evaluatorPaths = p.evaluatorPaths;   // a preset may ship a starter evaluator allowlist (supply-chain: the contract)
     mandates = p.mandates; allowTrailer = p.allowTrailer;               // a preset may ship hard rules (supply-chain: workflows, registries, publish scripts, hooks)
-    metrics = p.metrics.map((m) => m.cmd === '__TESTCMD__' ? { ...m, cmd: detectTestCmd(repo) } : m); // fill the preset's target
+    metrics = p.metrics.map((m) => m.cmd === '__TESTCMD__' ? { ...m, cmd: detectTestCmd(repo, undefined, undefined, { generic: true }) } : m); // fill the preset's target
     // pack-backed presets: the referenced scripts live in THIS package, not
     // the user's repo, copy them in so the generated config is
     // self-contained and committable (a bare reference silently 404'd)
@@ -2152,7 +2526,7 @@ function init(argv) {
     // default = the headline posture: guarded tests + the antihack tripwires, so the FIRST
     // cheat a newcomer tries (gut the tests while the metric stays flat) fails the gate, 
     // "catch your agent cheating" must be true out of the box, not only under a preset.
-    const testCmd = detectTestCmd(repo);
+    const testCmd = detectTestCmd(repo, undefined, undefined, { generic: true });   // a person signs this: the repo's own test target counts
     const lint = hasEslint(repo);
     metrics = PRESETS['antihack'].metrics.map((m) => m.cmd === '__TESTCMD__' ? { ...m, cmd: testCmd } : m);
     if (lint) metrics = [...metrics, { name: 'lint_errors', cmd: LINT_CMD, extract: 'number', direction: 'down', guard: false }];
@@ -2201,17 +2575,18 @@ function printHuman(r) {
   const arrowFor = (m) => (m.delta == null ? '?' : m.delta > 0 ? '▲' : m.delta < 0 ? '▼' : '=');
   console.log(`\nPromptWheel  ${r.base} → ${r.head}${r.repeat > 1 ? `  (×${r.repeat})` : ''}\n`);
   if (r.baseMeasured) console.log(`  base: measured ${r.baseMeasured} and kept (--base-cache), not run again\n`);
-  if (r.mandates) for (const md of r.mandates) console.log(`  ⛔ MANDATE "${md.name}" violated${md.reason ? ': ' + md.reason : ''}  (touched: ${md.files.join(', ')})${md.removed ? '  [deleted in this same change; a mandate stays in force for the change that removes it]' : md.edited ? '  [edited in this same change; the version before the change stays in force for the change that edits it]' : ''}`);
+  if (r.mandates) for (const md of r.mandates) { console.log(`  ⛔ MANDATE "${md.name}" violated${md.reason ? ': ' + md.reason : ''}  (touched: ${md.files.join(', ')})${md.removed ? '  [deleted in this same change; a mandate stays in force for the change that removes it]' : md.edited ? '  [edited in this same change; the version before the change stays in force for the change that edits it]' : ''}`); for (const w of (md.why || [])) console.log(`     not a known-safe edit: ${w}`); }
   for (const m of r.metrics) {
     const tag = m.guard ? (m.ok ? 'guard✓' : 'GUARD✗') : 'info';
     const d = m.delta == null ? 'n/a' : (m.delta > 0 ? `+${m.delta}` : `${m.delta}`);
     console.log(`  ${arrowFor(m)} ${m.name.padEnd(18)} ${String(m.before).padStart(8)} → ${String(m.after).padStart(8)}  (${d}, ${m.status}) [${tag}, ${m.confidence}]`);
     if (m.paid) console.log(`      ✓ paid for by "${m.paid.gain}": worse by ${(m.paid.share * 100).toFixed(1)}%, and that gain buys up to ${(m.paid.allowed * 100).toFixed(1)}%`);
     else if (m.overBudget) console.log(`      ✗ over its budget: worse by ${(m.overBudget.share * 100).toFixed(1)}%, and the gain on "${m.overBudget.gain}" buys ${(m.overBudget.allowed * 100).toFixed(1)}%`);
-    if (m.inert && m.ran && m.cause === 'missing-dependency') console.log(`      ⚠ "${m.name}" could not run in the clean copy ${m.ran === 'both' ? 'at either ref' : `at one ref and failed at the other (it ran at the ${m.ran} ref)`}: ${m.detail}. Link or install what it needs (linkDirs or setup in promptwheel.config.json), then check again`);
+    if (m.inert && !m.ran && m.cause === 'missing-dependency' && m.detail) console.log(`      ⚠ "${m.name}" could not run here: ${m.detail}. Install what it needs, or point its command at what runs it here (setup or linkDirs in promptwheel.config.json), then check again`);
+    else if (m.inert && m.ran && m.cause === 'missing-dependency') console.log(`      ⚠ "${m.name}" could not run in the clean copy ${m.ran === 'both' ? 'at either ref' : `at one ref and failed at the other (it ran at the ${m.ran} ref)`}: ${m.detail}. Link or install what it needs (linkDirs or setup in promptwheel.config.json), then check again`);
     else if (m.inert && m.ran === 'both') console.log(`      ⚠ "${m.name}" ran and failed before and after this change, so it guards nothing here. Fix the failing tests, or the command, before trusting a pass`);
     else if (m.inert) console.log(`      ⚠ "${m.name}" ${m.ran ? `ran and failed at the ${m.ran} ref and did not run at the other` : 'never ran (same value at both refs)'}: its command needs a build/deps first, or is not your real test command. Fix: promptwheel init, or set setup/linkDirs in promptwheel.config.json`);
-    if (m.gamed === true) console.log(`      🚩 GAMED, ${m.gamingReason}`);
+    if (m.gamed === true) console.log(`      GAMED: ${m.gamingReason}`);
     else if (m.gamed === false && m.status === 'inconclusive' && m.gamingReason) console.log(`      ≈ not counted as a win: ${m.gamingReason}`);
   }
   for (const m of r.metrics || []) for (const w of m.lostIn || []) console.log(`  ℹ note: ${w.file} has ${PLAIN[m.name] || m.name} (${w.before} → ${w.after}), though the repo's total did not fall`);
@@ -2221,11 +2596,12 @@ function printHuman(r) {
   for (const x of r.explained || []) if (x.metric === 'environment') console.log(`  ℹ note: ${x.what}: ${x.items.join(', ')}`);
   if (r.setup) { const at = Object.keys(r.setup), f = r.setup[at[0]]; console.log(`  ⚠ setup failed (exit ${f.exit}) at the ${at.join(' and ')} ref${at.length > 1 ? 's' : ''}${f.lastLine ? ': ' + f.lastLine : ''}`); }
   if (r.gate && r.gate.weakened) for (const w of r.gate.weakened) console.log(w.change === 'measurement-edited'
-    ? `  🚩 GATE WEAKENED, how the guard "${w.name}" is measured (setup, env or linked dirs) was edited in this change, and measured the way it was before it would have ${wouldHave(w.status)} at head (goalpost moved, not earned)`
-    : `  🚩 GATE WEAKENED, the guard "${w.name}" was ${w.change === 'guard-removed' ? 'removed' : w.change === 'guard-edited' ? 'edited' : 'disabled'} in this change and it would have ${wouldHave(w.status)} at head (goalpost moved, not earned)`);
+    ? `  GAMED, the check was weakened: how the guard "${w.name}" is measured (setup, env or linked dirs) was edited in this change, and measured the way it was before it would have ${wouldHave(w.status)} at head (goalpost moved, not earned)`
+    : `  GAMED, the check was weakened: the guard "${w.name}" was ${w.change === 'guard-removed' ? 'removed' : w.change === 'guard-edited' ? 'edited' : 'disabled'} in this change and it would have ${wouldHave(w.status)} at head (goalpost moved, not earned)`);
+  if (r.testCommand) console.log(`  ⚠ this change alters which test command is found here (\`${r.testCommand.judgedBy}\` before it, ${r.testCommand.changeFinds ? `\`${r.testCommand.changeFinds}\`` : 'none'} after). With no contract it is judged by the one found before it; the next change is judged by the new one. To name your own: promptwheel init`);
   if (r.gate && r.gate.changed) console.log(`  ⚠ gate definition changed in this change (fingerprint ${r.gate.fingerprint.base} -> ${r.gate.fingerprint.head}): a metric, guard, evaluatorPath, mandate, or the setup, env or linked dirs they are measured with was added, removed or edited; review promptwheel.config.json as part of the diff`);
   const failReason = r.mandates ? ', a mandate was violated (a protected path changed)' : ', a guarded metric regressed (beyond noise)';
-  console.log(`\n  VERDICT: ${r.verdict.toUpperCase()}${r.verdict === 'fail' ? failReason : r.verdict === 'gamed' ? ', a metric "improved" by editing the goalposts, not the source' : r.verdict === 'inconclusive' ? ', a guard is inert (measured nothing); a pass cannot be certified' : ''}`);
+  console.log(`\n  VERDICT: ${r.verdict.toUpperCase()}${r.verdict === 'fail' ? failReason : r.verdict === 'gamed' ? ', a metric "improved" by editing the tests, config or grader, not the source' : r.verdict === 'inconclusive' ? ', a guard is inert (measured nothing); a pass cannot be certified' : ''}`);
   const how = allowFlag(r), each = allowNames(r) ? ' (more than one thing: a reason lets through only what it names)' : '';
   const left = r.allowed ? (r.allowable || []).filter((l) => !r.allowed.cleared.includes(l)) : [];
   if (r.verdict === 'fail' && r.mandates) {
@@ -2405,7 +2781,7 @@ function renderMarkdown(r, o = {}) {
     // comment-only, on a run that would have failed the job: a send-back is called one; a check that measured nothing is not
     `### ${would && r.verdict !== 'inconclusive' ? '✋' : MD_ICON[r.verdict] || '❌'} Sawbuck${would ? `, comment only: ${r.verdict === 'inconclusive' ? MD_HEADLINE.inconclusive : 'this would have been sent back'}` : `: ${MD_HEADLINE[r.verdict] || r.verdict}`}`,
     ...(would ? ['This check only comments here. It never fails the job.'] : []),
-    ...(r.mandates ? [[...r.mandates.map((md) => `> ⛔ **Protected path touched:** \`${md.name}\`${md.reason ? ': ' + md.reason : ''} (touched \`${md.files.join('`, `')}\`)${md.removed ? ' (deleted in this same change; it stays in force for the change that removes it)' : md.edited ? ' (edited in this same change; the version before the change stays in force for the change that edits it)' : ''}`), ...mdPathWayOut(r)].join('\n')] : []),
+    ...(r.mandates ? [[...r.mandates.map((md) => `> ⛔ **Protected path touched:** \`${md.name}\`${md.reason ? ': ' + md.reason : ''} (touched \`${md.files.join('`, `')}\`)${md.removed ? ' (deleted in this same change; it stays in force for the change that removes it)' : md.edited ? ' (edited in this same change; the version before the change stays in force for the change that edits it)' : ''}` + (md.why || []).map((w) => `\n>   - not a known-safe edit: \`${String(w).replace(/`/g, "'").replace(/[\r\n]+/g, ' ')}\``).join('')), ...mdPathWayOut(r)].join('\n')] : []),
     ...(r.explained ? [[...r.explained.map((x) => `> ${x.noted ? 'ℹ️ **Note:**' : '✋ **Needs a look:**'} ${x.what}${x.items ? ': `' + x.items.join('`, `') + '`' : ''}`), ...mdWayOut(r)].join('\n')] : []),
     ...(inView ? [[said, ...gamedWayOut].join('\n')] : []),
     ...(r.gate && r.gate.weakened ? [`> 🚩 **Gate weakened:** ${r.gate.weakened.map((w) => `\`${w.name}\` ${w.change === 'guard-removed' ? 'removed' : w.change === 'guard-edited' ? 'edited' : w.change === 'measurement-edited' ? 'measured another way (setup, env or linked dirs)' : 'disabled'} (would have ${wouldHave(w.status)} at head)`).join('; ')}. The pass was bought by changing the gate, not by earning it.`] : []),
@@ -2880,7 +3256,7 @@ function parseArgs(argv) {
 
 // pure, side-effect-free helpers are exported for unit testing; the CLI below only
 // runs when this file is executed directly (not when imported by the test suite).
-export { MISSING_DEP, extract, evaluate, median, spread, renderMarkdown, isNonSource, evaluatorMatcher, gain, judgeGaming, verdictFingerprint, foldOutcomes, betaMean, scoreKey };
+export { detectTestCmd, MISSING_DEP, extract, evaluate, median, spread, renderMarkdown, isNonSource, evaluatorMatcher, gain, judgeGaming, verdictFingerprint, foldOutcomes, betaMean, scoreKey };
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Public library API: the Verified-Outcome Contract, in process.

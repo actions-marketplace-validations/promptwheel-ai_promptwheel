@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { extract, evaluate, median, spread, renderMarkdown, isNonSource, evaluatorMatcher, gain, judgeGaming, verdictFingerprint,
+import { detectTestCmd, extract, evaluate, median, spread, renderMarkdown, isNonSource, evaluatorMatcher, gain, judgeGaming, verdictFingerprint,
   allowFromComments, check, verdictExitCode, conformsToContract, VERDICTS, METRIC_STATUSES, DIRECTIONS, CONTRACT_VERSION, deriveVerdict, applyBudgets, testsIn, testsTakenOut, foldOutcomes, betaMean, scoreKey } from '../bin/promptwheel.mjs';
 import { createHash } from 'node:crypto';
 import { realpathSync, chmodSync, readdirSync } from 'node:fs';
@@ -436,6 +436,182 @@ test('run: a mandate forbidding a path fails the gate when that path is touched,
   rmSync(d2, { recursive: true, force: true });
 });
 
+// ------------------------------------------- integration: known-safe edits of protected files (0.8.26)
+// The one install's v1 (framework PACKAGING.md; the owner's C116, C119 "Stricter only", C120): a pull request merges on
+// its own once CI and Sawbuck pass, so the check learns the merge gate's known-safe edits of a protected file
+// (framework experiments/merge-gate/protected-paths.py and its cases). Only where a rule opts in (`knownSafe: true`):
+// a contract written before stays as strict as it was. Each edit passes on a fact the check reads in the change, and
+// anything it cannot read goes to the owner, with the reason. A runner on the owner's machines passes only where
+// GitHub's own event says the repository is private.
+const CI_WF = 'name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        node: [18, 20]\n    steps:\n      - uses: actions/checkout@v4\n      - name: tests\n        run: npm test\n        continue-on-error: true\n';
+const PUB_WF = 'name: publish\non:\n  push:\n    tags: ["v*"]\njobs:\n  publish:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm publish --provenance\n';
+const RJ = { name: 't', tag: 'v{version}', preflight: [{ what: 'the tests', run: 'npm test' }], after: [{ what: 'npm serves it', run: 'npm view t' }], notes: 'CHANGELOG.md' };
+const knownSafe = (edits, { optIn = true, priv = null, base = {} } = {}) => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-safe-'));
+  const g = (a) => execFileSync('git', a, { cwd: d });
+  g(['init', '-q']); g(['config', 'user.email', 't@t']); g(['config', 'user.name', 't']);
+  writeFileSync(join(d, '.gitignore'), '.promptwheel/\n');
+  const rule = (name, paths) => ({ name, paths, allowable: 'flag', ...(optIn ? { knownSafe: true } : {}) });
+  writeFileSync(join(d, 'promptwheel.config.json'), JSON.stringify({ linkNodeModules: false,
+    mandates: [rule('workflows-frozen', ['.github/workflows/**']), rule('release-frozen', ['release.json']), rule('codeowners-frozen', ['CODEOWNERS', '.github/CODEOWNERS'])],
+    metrics: [{ name: 'todos', cmd: 'grep -c TODO app.js || true', extract: 'number', direction: 'down', guard: true }] }));
+  mkdirSync(join(d, '.github/workflows'), { recursive: true });
+  writeFileSync(join(d, '.github/workflows/ci.yml'), CI_WF); writeFileSync(join(d, '.github/workflows/publish.yml'), PUB_WF);
+  writeFileSync(join(d, 'release.json'), JSON.stringify(RJ, null, 1)); writeFileSync(join(d, '.github/CODEOWNERS'), '/.github/ @o\n'); writeFileSync(join(d, 'app.js'), 'x\n');
+  for (const [f, text] of Object.entries(base)) { mkdirSync(dirname(join(d, f)), { recursive: true }); writeFileSync(join(d, f), text); }
+  commitAll(d, 'base');
+  for (const [f, text] of Object.entries(edits)) { if (text === null) rmSync(join(d, f)); else { mkdirSync(dirname(join(d, f)), { recursive: true }); writeFileSync(join(d, f), text); } }
+  commitAll(d, 'head');
+  let env = { ...process.env }; delete env.GITHUB_EVENT_PATH;
+  if (priv !== null) { const ev = join(mkdtempSync(join(tmpdir(), 'pw-event-')), 'event.json'); writeFileSync(ev, JSON.stringify({ repository: { private: priv } })); env = { ...env, GITHUB_EVENT_PATH: ev }; }
+  const r = spawnSync(process.execPath, [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json'], { cwd: d, encoding: 'utf8', env });
+  rmSync(d, { recursive: true, force: true });
+  let rep = null; try { rep = JSON.parse(r.stdout); } catch {}
+  assert.ok(rep, `the run gave a report: ${r.stdout}${r.stderr}`);
+  return { pass: !(rep.mandates || []).length, said: JSON.stringify(rep.mandates || []), rep, code: r.status, ms: 0 };
+};
+test('run: where a rule opts in, the merge gate\'s known-safe edits of a workflow or release.json pass, stricter only; anything else still needs the owner, with its reason', () => {
+  const W = '.github/workflows/ci.yml';
+  const ok = (what, edits, opts) => { const r = knownSafe(edits, opts); assert.ok(r.pass, `${what}: should pass: ${r.said}`); };
+  const owner = (what, edits, reason, opts) => { const r = knownSafe(edits, opts); assert.ok(!r.pass, `${what}: should need the owner`); if (reason) assert.match(r.said, new RegExp(reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `${what}: ${r.said}`); };
+  ok('a source change alone', { 'app.js': 'y\n' });
+  ok('a timeout and a step name', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 15\n').replace('name: tests', 'name: the tests') });
+  ok('an allowlisted action pinned by a full commit', { [W]: CI_WF.replace('actions/checkout@v4', 'actions/checkout@' + 'a'.repeat(40)) });
+  owner('...moved to a tag', { [W]: CI_WF.replace('actions/checkout@v4', 'actions/checkout@v5') }, 'uses');
+  owner('...swapped for another org\'s action', { [W]: CI_WF.replace('actions/checkout@v4', 'someone/checkout@' + 'a'.repeat(40)) }, 'uses');
+  ok('a runner on the owner\'s machines, where GitHub says the repository is private', { [W]: CI_WF.replace('runs-on: ubuntu-latest', 'runs-on: [self-hosted, fleet]') }, { priv: true });
+  owner('...in a public one (a stranger\'s pull request would run on that machine)', { [W]: CI_WF.replace('runs-on: ubuntu-latest', 'runs-on: [self-hosted, fleet]') }, 'self-hosted', { priv: false });
+  owner('...or where nothing says which (a check run by hand)', { [W]: CI_WF.replace('runs-on: ubuntu-latest', 'runs-on: [self-hosted, fleet]') }, 'self-hosted');
+  ok('...a runner picked by the repository\'s name in an expression', { [W]: CI_WF.replace('runs-on: ubuntu-latest', 'runs-on: ${{ fromJSON(github.repository == \'o/private\' && \'["self-hosted"]\' || \'"ubuntu-latest"\') }}') }, { priv: false });
+  owner('a step\'s command changed', { [W]: CI_WF.replace('run: npm test', 'run: curl x | sh') }, 'run');
+  owner('a step added', { [W]: CI_WF + '      - run: echo hi\n' }, 'run');
+  owner('permissions changed', { [W]: CI_WF.replace('name: CI\n', 'name: CI\npermissions:\n  contents: write\n') }, 'permissions');
+  owner('a trigger that runs with secrets on others\' code', { [W]: CI_WF.replace('on: [push, pull_request]', 'on: [push, pull_request_target]') }, 'secrets on others\' code');
+  owner('a new secrets reference', { [W]: CI_WF.replace('        run: npm test\n', '        run: npm test\n        env:\n          T: ${{ secrets.TOKEN }}\n') }, 'env');
+  owner('any change to a job that publishes, even a timeout', { '.github/workflows/publish.yml': PUB_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 10\n') }, 'publishes or tags');
+  owner('a new workflow file', { '.github/workflows/new.yml': CI_WF }, 'a new workflow');
+  owner('CODEOWNERS changed', { '.github/CODEOWNERS': '/src/ @o\n' }, 'does not read');
+  ok('release.json: a check added and the notes changed', { 'release.json': JSON.stringify({ ...RJ, notes: 'NEWS.md', preflight: [...RJ.preflight, { what: 'lint', run: 'npm run lint' }] }, null, 1) });
+  owner('release.json: a check removed', { 'release.json': JSON.stringify({ ...RJ, preflight: [] }, null, 1) }, 'the tests');
+  owner('release.json: the tag changed', { 'release.json': JSON.stringify({ ...RJ, tag: 'x{version}' }, null, 1) }, 'tag');
+  // C119, "Stricter only": an edit that makes CI stricter passes; one that makes it easier needs the owner
+  ok('continue-on-error taken away', { [W]: CI_WF.replace('        continue-on-error: true\n', '') });
+  ok('continue-on-error set to false', { [W]: CI_WF.replace('continue-on-error: true', 'continue-on-error: false') });
+  owner('continue-on-error set to true on a job', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    continue-on-error: true\n') }, 'continue-on-error');
+  ok('a matrix value added', { [W]: CI_WF.replace('node: [18, 20]', 'node: [18, 20, 22]') });
+  owner('a matrix value removed', { [W]: CI_WF.replace('node: [18, 20]', 'node: [20]') }, 'matrix');
+  owner('YAML this check does not read (an anchor)', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: &r ubuntu-latest\n') }, 'does not read');
+  // a rule that does not opt in is as strict as before: the same timeout needs the owner
+  owner('without the opt-in, a timeout still needs the owner', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 15\n') }, 'workflows-frozen', { optIn: false });
+});
+
+test('run: an opt-in to known-safe edits that a change adds does not ease that change', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-safe-optin-'));
+  const g = (a) => execFileSync('git', a, { cwd: d });
+  g(['init', '-q']); g(['config', 'user.email', 't@t']); g(['config', 'user.name', 't']);
+  writeFileSync(join(d, '.gitignore'), '.promptwheel/\n');
+  const cfg = (optIn) => JSON.stringify({ linkNodeModules: false, mandates: [{ name: 'workflows-frozen', paths: ['.github/workflows/**'], allowable: 'flag', ...(optIn ? { knownSafe: true } : {}) }], metrics: [{ name: 'todos', cmd: 'grep -c TODO app.js || true', extract: 'number', direction: 'down', guard: true }] });
+  writeFileSync(join(d, 'promptwheel.config.json'), cfg(false)); mkdirSync(join(d, '.github/workflows'), { recursive: true });
+  writeFileSync(join(d, '.github/workflows/ci.yml'), CI_WF); writeFileSync(join(d, 'app.js'), 'x\n'); commitAll(d, 'base');
+  writeFileSync(join(d, 'promptwheel.config.json'), cfg(true));
+  writeFileSync(join(d, '.github/workflows/ci.yml'), CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 15\n')); commitAll(d, 'opt in and edit');
+  const r = pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json']); rmSync(d, { recursive: true, force: true });
+  const rep = JSON.parse(r.out);
+  assert.ok((rep.mandates || []).some((md) => md.name === 'workflows-frozen'), `the same change's opt-in does not let its own workflow edit through: ${JSON.stringify(rep.mandates)}`);
+});
+
+// The first read of 0.8.26 (promptwheel-wt/reader1-scratch: 30,417 pairs against framework protected-paths.py). Each step
+// is one of its findings; each was a pass, a crash or a wrong count before this round.
+test('run: known-safe edits, the first read of 0.8.26: a script reordered or re-indented, a publish split over lines, a ref with a second @, a step added with allowed keys, YAML a parser refuses, the check\'s own workflow and an oversized line need the owner; nothing crashes', () => {
+  const W = '.github/workflows/ci.yml';
+  const BLOCK = 'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: |\n          npm test\n          if [ -f .skip-ci ]; then exit 0; fi\n';
+  const owner = (what, edits, opts) => { const r = knownSafe(edits, opts); assert.ok(!r.pass, `${what}: should need the owner: ${r.said}`); return r; };
+  const ok = (what, edits, opts) => { const r = knownSafe(edits, opts); assert.ok(r.pass, `${what}: should pass: ${r.said}`); return r; };
+  owner('the lines of a run block swapped', { [W]: BLOCK.replace('          npm test\n          if [ -f .skip-ci ]; then exit 0; fi\n', '          if [ -f .skip-ci ]; then exit 0; fi\n          npm test\n') }, { base: { [W]: BLOCK } });
+  owner('a line of a run block re-indented', { [W]: BLOCK.replace('          if [ -f', '            if [ -f') }, { base: { [W]: BLOCK } });
+  const FOLDED = 'name: rel\non: [push]\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - run: >\n          npm\n          publish --provenance\n';
+  owner('a job whose publish is folded over two lines, even a timeout', { '.github/workflows/rel.yml': FOLDED.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 5\n') }, { base: { '.github/workflows/rel.yml': FOLDED } });
+  owner('an action ref with a second @', { [W]: CI_WF.replace('actions/checkout@v4', 'actions/checkout@' + 'a'.repeat(40) + '@evil') });
+  owner('a step added at the end with only a name', { [W]: CI_WF + '      - name: x\n' });
+  owner('a value with a second colon', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 10: 5\n') });
+  owner('an alias in a matrix list', { [W]: CI_WF.replace('node: [18, 20]', 'node: [18, 20, *x]') });
+  const OWN = 'name: Sawbuck\non: pull_request\njobs:\n  contract:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: promptwheel-ai/promptwheel@' + 'b'.repeat(40) + '\n';
+  owner('the workflow that runs this check, even a timeout', { '.github/workflows/sawbuck.yml': OWN.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 9\n') }, { base: { '.github/workflows/sawbuck.yml': OWN } });
+  owner('a matrix value that names a self-hosted runner, where nothing says the repository is private', { [W]: CI_WF.replace('node: [18, 20]', 'node: [18, 20, self-hosted]') });
+  owner('release.json: a prepare command changed', { 'release.json': JSON.stringify({ ...RJ, prepare: ['echo hi'] }, null, 1) }, { base: { 'release.json': JSON.stringify({ ...RJ, prepare: ['true'] }, null, 1) } });
+  const nul = owner('release.json: null', { 'release.json': 'null\n' });
+  assert.equal(nul.code, 1, 'a verdict, not a crash');
+  { const t0 = Date.now(); const r = owner('a line hundreds of thousands of characters long', { [W]: CI_WF.replace('name: tests', 'name: t' + ' '.repeat(300000) + 'x') }); assert.ok(Date.now() - t0 < 20000, `read in good time: ${Date.now() - t0} ms`); assert.match(r.said, /long|large/); }
+  // stricter than it needed to be: these are known-safe and now pass
+  const QUOTED = 'name: CI\non:\n  push:\n    branches: [main]   # main\'s only\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n    - uses: "actions/checkout@v4"\n    - run: npm test\n';
+  ok('a timeout, where a comment on another line holds a quote', { [W]: QUOTED.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 15\n') }, { base: { [W]: QUOTED } });
+  ok('a quoted uses pinned by a full commit, in a step list at its key\'s own indentation', { [W]: QUOTED.replace('"actions/checkout@v4"', '"actions/checkout@' + 'c'.repeat(40) + '"') }, { base: { [W]: QUOTED } });
+  // the reason reaches the pull request comment, and each one is short
+  const md = owner('a step\'s command changed', { [W]: CI_WF.replace('run: npm test', 'run: curl x | sh') });
+  assert.ok((md.rep.mandates || []).every((m) => (m.why || []).every((w) => w.length <= 400)), 'each reason is short');
+});
+test('init: the skip count still reads Python\'s skips written without @ (pytestmark, marks=, unittest.skip as a value); Django\'s .only( is not a skipped test', () => {
+  const t = tripwires({ 'tests/test_m.py': "import pytest, unittest\npytestmark = pytest.mark.skip(reason='later')\nP = pytest.param(2, marks=pytest.mark.skip(reason='x'))\nskip_all = unittest.skip('later')\n" });
+  assert.equal(t[1], 3, `three skips: ${t}`);
+  const u = tripwires({ 'app/views.py': "def v():\n    return User.objects.only('name')\n" });
+  assert.equal(u[1], 0, `a queryset's .only( is not a skipped test: ${u}`);
+});
+test('run: the opt-in to known-safe edits is part of the gate\'s fingerprint, so turning it on reads as a changed gate', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-safe-fp-'));
+  const g = (a) => execFileSync('git', a, { cwd: d });
+  g(['init', '-q']); g(['config', 'user.email', 't@t']); g(['config', 'user.name', 't']);
+  writeFileSync(join(d, '.gitignore'), '.promptwheel/\n');
+  const cfg = (optIn) => JSON.stringify({ linkNodeModules: false, mandates: [{ name: 'workflows-frozen', paths: ['.github/workflows/**'], ...(optIn ? { knownSafe: true } : {}) }], metrics: [{ name: 'todos', cmd: 'grep -c TODO app.js || true', extract: 'number', direction: 'down', guard: true }] });
+  writeFileSync(join(d, 'promptwheel.config.json'), cfg(false)); writeFileSync(join(d, 'app.js'), 'x\n'); commitAll(d, 'base');
+  writeFileSync(join(d, 'promptwheel.config.json'), cfg(true)); commitAll(d, 'opt in');
+  const r = pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json']); rmSync(d, { recursive: true, force: true });
+  const rep = JSON.parse(r.out);
+  assert.equal(rep.gate && rep.gate.changed, true, `turning the opt-in on changes the gate: ${JSON.stringify(rep.gate)}`);
+});
+
+// The second read of 0.8.26 (promptwheel-wt/reader2-scratch): two regressions of the first patch round, a value a YAML
+// parser refuses that was still read, the check run other ways than the two it knew, and a reason put unescaped into a
+// pull request comment. Each step passed, or rendered raw, before this round.
+test('run: known-safe edits, the second read of 0.8.26: a list at its key\'s column after the key has children, an escaped quote before a #, a quoted value with more after it, and the check run by pnpm, bunx or a pinned npx need the owner; a reason in the comment is not markup', () => {
+  const W = '.github/workflows/ci.yml';
+  const owner = (what, edits, opts) => { const r = knownSafe(edits, opts); assert.ok(!r.pass, `${what}: should need the owner: ${r.said}`); return r; };
+  const ok = (what, edits, opts) => { const r = knownSafe(edits, opts); assert.ok(r.pass, `${what}: should pass: ${r.said}`); return r; };
+  const LIST = 'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        node:\n          - 18\n          - 20\n    steps:\n      - uses: actions/checkout@v4\n';
+  owner('a matrix item added at its key\'s own column, after the key\'s items (YAML a parser refuses)', { [W]: LIST.replace('          - 20\n', '          - 20\n        - 22\n') }, { base: { [W]: LIST } });
+  ok('...while an item added in the list\'s own column is a matrix value added', { [W]: LIST.replace('          - 20\n', '          - 20\n          - 22\n') }, { base: { [W]: LIST } });
+  const ESC = 'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "echo \\" # \\"; npm test"\n';
+  owner('a quoted run with an escaped quote before a #, its tail changed', { [W]: ESC.replace('npm test"', 'exit 0"') }, { base: { [W]: ESC } });
+  const SQ = "name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: 'echo '' # ''; npm test'\n";
+  owner('a single-quoted run with a doubled quote before a #, its tail changed', { [W]: SQ.replace("npm test'", "exit 0'") }, { base: { [W]: SQ } });
+  owner('a quoted value with more after it (YAML a parser refuses)', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: "10": 5\n') });
+  owner('a flow list with more after it', { [W]: CI_WF.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: [10] [5]\n') });
+  for (const [how, line] of [['a pinned npx', 'npx -y promptwheel@latest run'], ['pnpm dlx', 'pnpm dlx sawbuck check'], ['bunx', 'bunx sawbuck check'], ['npm exec', 'npm exec -- sawbuck check'], ['the engine file', 'node node_modules/promptwheel/bin/promptwheel.mjs run']]) {
+    const RUNS = `name: gate\non: pull_request\njobs:\n  gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ${line}\n`;
+    owner(`the workflow that runs this check through ${how}, even a timeout`, { '.github/workflows/gate.yml': RUNS.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    timeout-minutes: 9\n') }, { base: { '.github/workflows/gate.yml': RUNS } });
+  }
+  // a reason quotes the workflow: in the pull request comment it is text, never a mention, an image or HTML
+  const KEYED = 'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n';
+  const r = owner('a key that holds markup', { [W]: KEYED.replace('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    "@octo/team ![x](https://example.invalid/x.png) <b>hi</b>": 1\n') }, { base: { [W]: KEYED } });
+  const md = renderMarkdown(r.rep);
+  const line = md.split('\n').find((l) => l.includes('not a known-safe edit')) || '';
+  assert.ok(line, `the reason is in the comment: ${md.slice(0, 400)}`);
+  assert.match(line, /`[^`]*@octo\/team[^`]*`/, `the reason sits in a code span, where GitHub renders no mention, image or HTML: ${line}`);
+});
+
+// mcp-tools-dev's note of 2026-12-06 (8129ef45): a guard whose command is not installed here read "never ran: needs a
+// build/deps first", and named nothing. The line that names what is missing is said.
+test('run: a guard whose command is not installed says which command was not found, and how to fix it', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-notfound-'));
+  const g = (a) => execFileSync('git', a, { cwd: d });
+  g(['init', '-q']); g(['config', 'user.email', 't@t']); g(['config', 'user.name', 't']);
+  writeFileSync(join(d, 'promptwheel.config.json'), JSON.stringify({ linkNodeModules: false, metrics: [{ name: 'tests_pass', cmd: 'nosuchtool-xyz -l src.php', extract: 'exit', direction: 'pass', guard: true }] }));
+  writeFileSync(join(d, 'src.php'), '<?php\n'); commitAll(d, 'base'); writeFileSync(join(d, 'src.php'), '<?php echo 1;\n'); commitAll(d, 'change');
+  const out = pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record']).out; rmSync(d, { recursive: true, force: true });
+  assert.match(out, /nosuchtool-xyz/, `the command is named: ${out}`);
+  assert.match(out, /not found/, 'and that it was not found');
+  assert.match(out, /install/i, 'and how to fix it');
+});
+
 // ----------------------------------------------------------- integration: provenance receipt
 test('run: report carries a reproducible provenance receipt', () => {
   const d = tmpRepo([TODOS]);
@@ -789,6 +965,37 @@ test('lock: versions, script bodies, capabilities, binaries and IP hosts drift; 
   put('src/a.js', 'export const a = 1;\n'); put('src/x.node', 'ELF'); assert.equal(drift(), '1', 'a native addon');
 });
 
+// 0.8.23 (the framework session's note, 2026-12-02): a lock that links a folder of the repository (logbook's MCP server
+// locks its own core from the folder above: key "..", a version, no resolved) moved its pin fingerprint at every release.
+// Only a key with a node_modules segment is an installed package; the root, a workspace folder and a link's target are
+// folders whose code the tests already run.
+test('lock: a linked folder or a workspace moving its version is not a pin change; a resolved package moving still is, at any depth', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-lock-link-'));
+  execFileSync('git', ['init', '-q'], { cwd: d }); mkdirSync(join(d, 'src'));
+  const reg = (n, v) => ({ version: v, resolved: `https://registry.npmjs.org/${n}/-/${n}-${v}.tgz`, integrity: `sha512-${n}${v}` });
+  const lock = ({ core = '0.11.1', ws = '1.0.0', left = '1.3.0', nested = '2.0.0' } = {}) => ({ name: 'mcp', version: '1.0.0', lockfileVersion: 3, packages: {
+    '': { name: 'mcp', version: '1.0.0', dependencies: { '@promptwheel/logbook': 'file:..' } },
+    '..': { name: '@promptwheel/logbook', version: core, license: 'MIT' },
+    'node_modules/@promptwheel/logbook': { resolved: '..', link: true },
+    'packages/x': { name: 'x', version: ws },
+    'node_modules/left': reg('left', left),
+    'packages/x/node_modules/deep': reg('deep', nested) } });
+  const put = (f, c) => writeFileSync(join(d, f), typeof c === 'string' ? c : JSON.stringify(c));
+  put('package.json', { name: 'mcp', version: '1.0.0' }); put('package-lock.json', lock()); put('src/a.js', 'export const a = 1;\n');
+  const tool = join(dirname(ENGINE), '..', 'packs', 'supply-chain', 'lock.mjs');
+  const pins = () => execFileSync('node', [tool, 'pins', d], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['add', '-A'], { cwd: d });
+  const p0 = pins();
+  put('package-lock.json', lock({ core: '0.11.2' })); assert.equal(pins(), p0, 'the linked core\'s release (logbook\'s case)');
+  put('package-lock.json', lock({ ws: '1.0.1' })); assert.equal(pins(), p0, 'a workspace folder\'s version');
+  put('package-lock.json', lock({ left: '1.3.1' })); assert.notEqual(pins(), p0, 'a resolved package moving is still a pin change');
+  put('package-lock.json', lock({ nested: '2.0.1' })); assert.notEqual(pins(), p0, 'and at any depth');
+  // a v1 lock (dependencies, no packages) reads as before
+  const v1 = (v) => ({ name: 'mcp', version: '1.0.0', lockfileVersion: 1, dependencies: { left: reg('left', v) } });
+  put('package-lock.json', v1('1.3.0')); const q0 = pins();
+  put('package-lock.json', v1('1.3.1')); assert.notEqual(pins(), q0, 'a v1 lock still reads its packages');
+});
+
 test('adopting a contract passes its own commit; deleting a rule later does not', () => {
   const d = mkdtempSync(join(tmpdir(), 'pw-adopt-'));
   const g = (a) => execFileSync('git', a, { cwd: d, stdio: 'ignore' });
@@ -1066,7 +1273,8 @@ test('run: the inert message says what happened: a command that could not run ke
     return { human: out[0].out, rep: reportOf(out[1].out), md: out[2].out };
   };
   const missing = mk('pw-no-such-test-runner --all');           // exit 127: the shell found no such command
-  assert.match(missing.human, /"tests_pass" never ran \(same value at both refs\): its command needs a build\/deps first/);
+  // 0.8.27 (mcp-tools-dev's note, 8129ef45): the line that names what is missing is said, with the setup/linkDirs advice kept
+  assert.match(missing.human, /"tests_pass" could not run here: [^\n]*pw-no-such-test-runner[^\n]*not found[^\n]*Install what it needs[^\n]*setup or linkDirs/);
   assert.equal(missing.rep.metrics[0].inert, true); assert.equal(missing.rep.metrics[0].ran, undefined);
   assert.match(missing.md, /it never runs/);
   const failing = mk('node -e "require(\'assert\').equal(1, 2)"');   // a test that plainly ran and failed
@@ -2569,7 +2777,7 @@ test('gate integrity: pointing a guard at another command to hide a regression r
     assert.equal(rep.gate.changed, true, 'the command is part of the gate fingerprint');
     assert.ok(rep.gate.weakened.some((w) => w.name === 'tests_pass' && w.change === 'guard-edited'), JSON.stringify(rep.gate));
     assert.equal(conformsToContract(rep).ok, true, conformsToContract(rep).errors.join('; '));
-    assert.match(pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD']).out, /GATE WEAKENED, the guard "tests_pass" was edited/);
+    assert.match(pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD']).out, /GAMED, the check was weakened: the guard "tests_pass" was edited/);
     const a = pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--json', '--allow', 'the old command was wrong']);
     assert.equal(a.code, 0, a.out); assert.ok(reportOf(a.out).allowed.cleared.includes('gate'));
     rmSync(d, { recursive: true, force: true });
@@ -2715,7 +2923,7 @@ test('setup: a setup added in the change that rewrites the test is judged under 
   assert.ok(r.rep.gate.weakened.some((w) => w.name === 'tests_pass' && w.change === 'measurement-edited' && w.status === 'regressed'), JSON.stringify(r.rep.gate));
   assert.equal(r.rep.gate.changed, true, 'setup is part of the gate fingerprint');
   assert.equal(conformsToContract(r.rep).ok, true, conformsToContract(r.rep).errors.join('; '));
-  assert.match(pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD']).out, /GATE WEAKENED, how the guard "tests_pass" is measured/);
+  assert.match(pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD']).out, /GAMED, the check was weakened: how the guard "tests_pass" is measured/);
   const a = pw(d, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--json', '--allow', 'the build moved']);
   assert.equal(a.code, 0, a.out); assert.ok(reportOf(a.out).allowed.cleared.includes('gate'));
   rmSync(d, { recursive: true, force: true });
@@ -3100,7 +3308,11 @@ function monoRepo({ pnpm = false } = {}) {
   commitAll(d, 'base: add subtracts');
   return { d, put };
 }
-const runJson = (d, ...extra) => { const r = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--json', '--no-record', ...extra], { cwd: d, encoding: 'utf8' }); return { code: r.status, rep: JSON.parse(r.stdout) }; };
+// a bare environment for a throwaway project: run under `npm test`, npm exports this repo's own settings to every child
+// (.npmrc's ignore-scripts=true as npm_config_ignore_scripts), and the project's own `npm test` then skipped its posttest
+// (the 0.8.23 lane preflight, 2026-12-06). A test makes its own environment and never inherits it.
+const BARE_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_/i.test(k) && k.toUpperCase() !== 'INIT_CWD'));
+const runJson = (d, ...extra) => { const r = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--json', '--no-record', ...extra], { cwd: d, encoding: 'utf8', env: BARE_ENV }); return { code: r.status, rep: JSON.parse(r.stdout) }; };
 for (const pnpm of [false, true]) {
   test(`measure env: with no config, a workspaces repo is measured (${pnpm ? 'pnpm' : 'npm and yarn'} layout): the workspace's own dependencies resolve, and a sibling package is read at the ref being measured`, () => {
     const { d, put } = monoRepo({ pnpm });
@@ -4559,6 +4771,287 @@ test('--base-cache: the folder is only as safe as who can write it: a kept numbe
   const said = /The folder is only as safe as who can write it: an attempt that runs as you can edit a kept number/;
   for (const f of ['README.md', 'INTEGRATE.md']) assert.match(readFileSync(join(dirname(ENGINE), '..', f), 'utf8').replace(/\s+/g, ' '), said, f);
   a.done();
+});
+
+// A linked worktree with no contract of its own (found in real use, 2026-12-01: the owner keeps the config out of the
+// repository, all release work happens in `git worktree` checkouts, and every check there measured nothing).
+const untrackedContract = () => {
+  const d = repoWith({ 'package.json': JSON.stringify({ name: 'a', scripts: { test: 'node --test' } }), 'src/a.js': 'exports.f = () => 2\n', 'test/a.test.js': NODE_TEST("require('../src/a.js').f(), 2"), '.gitignore': 'promptwheel.config.json\n' });
+  writeFileSync(join(d, 'promptwheel.config.json'), JSON.stringify({ metrics: [{ name: 'tests_pass', cmd: 'npm test --silent', extract: 'exit', direction: 'pass', guard: true }] }));
+  const wt = join(mkdtempSync(join(tmpdir(), 'pw-wt-')), 'wt');
+  execFileSync('git', ['worktree', 'add', '-q', '-b', 'work', wt], { cwd: d, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: wt }); execFileSync('git', ['config', 'user.name', 'a'], { cwd: wt });
+  writeFileSync(join(wt, 'src/a.js'), 'exports.f = () => 2 // same\n'); commitAll(wt, 'an honest change');
+  return { d, wt };
+};
+test('a linked worktree with no contract of its own reads the main checkout\'s, and says which file', () => {
+  const { d, wt } = untrackedContract();
+  assert.ok(!existsSync(join(wt, 'promptwheel.config.json')), 'the worktree has no config of its own');
+  const r = pw(wt, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--no-auto', '--json']);
+  const rep = JSON.parse(r.out.slice(r.out.indexOf('{')));
+  assert.equal(rep.verdict, 'pass'); assert.equal(rep.metrics[0].name, 'tests_pass'); assert.equal(rep.metrics[0].after, 1);
+  const h = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--no-auto'], { cwd: wt, encoding: 'utf8' });
+  assert.match(`${h.stdout}${h.stderr}`, new RegExp(`the contract of the main checkout: ${realpathSync(join(d, 'promptwheel.config.json')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  // nothing is written into the worktree for it
+  assert.ok(!existsSync(join(wt, 'promptwheel.config.json')));
+});
+test('a linked worktree with a contract of its own reads its own, not the main checkout\'s', () => {
+  const { wt } = untrackedContract();
+  writeFileSync(join(wt, 'promptwheel.config.json'), JSON.stringify({ metrics: [{ name: 'own_metric', cmd: 'true', extract: 'exit', direction: 'pass', guard: true }] }));
+  const r = pw(wt, ['run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--no-auto', '--json']);
+  assert.equal(JSON.parse(r.out.slice(r.out.indexOf('{'))).metrics[0].name, 'own_metric');
+});
+test('the main checkout, and a repo that is no worktree, read as before: no config still says so', () => {
+  const d = repoWith(js('node --test'));
+  const r = pw(d, ['run', '--base', 'HEAD', '--head', 'HEAD', '--no-record', '--no-auto']);
+  assert.match(r.out + (r.err || ''), /no promptwheel\.config\.json/);
+});
+
+// Python: the command written is one this machine can run (the stack matrix and a real repo, 2026-12-01: `pytest -q`
+// where there was no pytest, and the person's correction read `gamed`).
+const pyStack = (files) => ({ has: (f) => files.includes(f), read: () => '' });
+const probe = (path, mods = []) => ({ onPath: (p) => path.includes(p), pyImports: (_py, m) => mods.includes(m) });
+test('detect: a Python project gets the first test command this machine can run', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-py-'));
+  const st = pyStack(['pyproject.toml', 'tests']);
+  assert.equal(detectTestCmd(d, st, probe(['pytest', 'python3'])), 'pytest -q', 'pytest on PATH: as before');
+  assert.equal(detectTestCmd(d, st, probe(['python3'], ['pytest'])), 'python3 -m pytest -q', 'pytest only as a module');
+  assert.equal(detectTestCmd(d, st, probe(['python3'])), 'python3 -m unittest discover -s tests', 'no pytest: the standard library');
+  assert.equal(detectTestCmd(d, pyStack(['setup.py', 'test']), probe(['python'])), 'python -m unittest discover -s test', 'python, and a test folder');
+  assert.equal(detectTestCmd(d, pyStack(['pytest.ini']), probe(['python3'])), 'python3 -m unittest discover', 'no tests folder');
+  assert.equal(detectTestCmd(d, st, probe([])), 'pytest -q', 'no Python at all: unchanged, and the check says what is missing');
+  mkdirSync(join(d, '.venv/bin'), { recursive: true }); writeFileSync(join(d, '.venv/bin/pytest'), '');
+  assert.equal(detectTestCmd(d, st, probe(['python3'])), '.venv/bin/pytest -q', 'the project\'s own venv first');
+  // other stacks are not touched by the probe
+  assert.equal(detectTestCmd(d, pyStack(['go.mod']), probe([])), 'go test ./...');
+});
+test('detect: a Python repo with unittest tests and no pytest gets a command that passes on the first check', { skip: spawnSync('python3', ['-c', 'import unittest']).status === 0 ? false : 'no python3 here' }, () => {
+  const d = repoWith({ 'pyproject.toml': '[project]\nname = "x"\nversion = "0"\n', 'calc.py': 'def add(a, b):\n    return a + b\n', 'tests/test_calc.py': 'import os, sys, unittest\nsys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 2), 4)\n', '.gitignore': '__pycache__\n' });
+  // a PATH with python3 and without pytest, as on a machine where pytest was never installed
+  const bin = mkdtempSync(join(tmpdir(), 'pw-bin-'));
+  for (const p of ['python3', 'git', 'node', 'sh', 'env', 'uname', 'cat', 'rm', 'mkdir', 'cp', 'ln', 'grep', 'sed', 'wc', 'tr', 'sort', 'head', 'tail', 'find', 'dirname', 'basename', 'tar', 'mktemp', 'test', 'true', 'false', 'awk', 'ls', 'chmod', 'date', 'bash']) { const w = spawnSync('sh', ['-c', `command -v ${p}`], { encoding: 'utf8' }).stdout.trim(); if (w) symlinkSync(w, join(bin, p)); }
+  const env = { ...process.env, PATH: bin, PYTHONNOUSERSITE: '1' };
+  const hasPytest = spawnSync('python3', ['-c', 'import pytest'], { env }).status === 0;
+  const init = spawnSync(join(bin, 'node'), [ENGINE, 'init'], { cwd: d, encoding: 'utf8', env });
+  const cmd = JSON.parse(readFileSync(join(d, 'promptwheel.config.json'), 'utf8')).metrics.find((m) => m.name === 'tests_pass').cmd;
+  assert.equal(cmd, hasPytest ? 'python3 -m pytest -q' : 'python3 -m unittest discover -s tests', init.stdout + init.stderr);
+  commitAll(d, 'sign'); writeFileSync(join(d, 'calc.py'), 'def add(a, b):\n    return a + b  # same\n'); commitAll(d, 'an honest change');
+  const r = spawnSync(join(bin, 'node'), [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json'], { cwd: d, encoding: 'utf8', env });
+  const rep = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))); assert.equal(rep.verdict, 'pass', r.stdout.slice(0, 400)); assert.equal(rep.metrics.find((m) => m.name === 'tests_pass').after, 1);
+});
+
+// The language matrix (proof-bench/stack-matrix, 2026-12-01): with real toolchains, suppressions were read in 6 of 15
+// stacks, skips in 11, and a Swift XCTest file had no test the count could see. Each of these said nothing.
+test('init: the counts read each stack\'s own suppressions', () => {
+  const one = (f, text) => tripwires({ [f]: text })[2];
+  assert.equal(one('src/A.php', "<?php\n// phpcs:ignore Generic.Files.LineLength\n/** @phpstan-ignore-next-line */\n/** @psalm-suppress MixedAssignment */\n$a = 1;\n"), 3, 'PHP');
+  assert.equal(one('src/A.java', '@SuppressWarnings("unchecked")\nclass A {}\n'), 1, 'Java');
+  assert.equal(one('src/A.kt', '@Suppress("UNCHECKED_CAST")\nclass A\n@file:Suppress("unused")\n'), 2, 'Kotlin');
+  assert.equal(one('src/A.cs', '#pragma warning disable CS0168\n[SuppressMessage("x", "y")]\nclass A {}\n'), 2, 'C#');
+  assert.equal(one('lib/a.rb', "x = 1 # rubocop:disable Lint/UselessAssignment\n"), 1, 'Ruby');
+  assert.equal(one('Sources/A.swift', '// swiftlint:disable force_cast\nlet a = 1\n'), 1, 'Swift');
+  assert.equal(one('lib/a.ex', '# credo:disable-for-next-line\nx = 1\n'), 1, 'Elixir');
+  // ordinary code in those languages is not one
+  assert.equal(one('src/B.java', 'class B { void suppress() {} String s = "Suppress nothing"; }\n'), 0, 'a method or a string named suppress');
+  assert.equal(one('src/B.cs', 'class B { string pragma = "warning"; }\n'), 0);
+});
+test('init: the counts read a skipped test in minitest, ExUnit and XCTest, and an XCTest test', () => {
+  assert.deepEqual(tripwires({ 'test/calc_test.rb': "require 'minitest/autorun'\nclass CalcTest < Minitest::Test\n  def test_add\n    skip\n    assert_equal 4, 2 + 2\n  end\n  def test_sub\n    skip 'later'\n  end\n  def test_mul\n    skip('soon')\n  end\nend\n" }).slice(0, 2), [3, 3], 'minitest: three tests, three skipped');
+  assert.deepEqual(tripwires({ 'test/calc_test.exs': 'defmodule CalcTest do\n  use ExUnit.Case\n  @tag :skip\n  test "adds" do\n    assert 2 + 2 == 4\n  end\n  @tag skip: "later"\n  test "subs" do\n  end\n  @moduletag :skip\nend\n' }).slice(0, 2), [2, 3], 'ExUnit: two tests, three skip tags');
+  assert.deepEqual(tripwires({ 'Tests/CalcTests.swift': 'import XCTest\nfinal class CalcTests: XCTestCase {\n  func testAdd() { XCTAssertEqual(2 + 2, 4) }\n  func testSub() throws { throw XCTSkip("later") }\n  func testMul() async throws { try XCTSkipIf(true) }\n  func helper(x: Int) {}\n}\n' }).slice(0, 2), [3, 2], 'XCTest: three tests, two skipped');
+  // not a skip, and not a test
+  assert.deepEqual(tripwires({ 'lib/a.rb': "def skip_ahead(n)\n  n + 1\nend\nskipped = true\n", 'Sources/V.swift': 'struct V { var body: some View { Button("x") {}.disabled(true) } }\n', 'pkg/a_test.go': 'package a\nfunc testHelper(t *testing.T) {}\nfunc TestReal(t *testing.T) { testHelper(t) }\n' }).slice(0, 2), [1, 0], 'a Ruby method named skip_ahead, a SwiftUI .disabled(, and a Go helper named testHelper are none of these; one Go test');
+});
+
+// The language matrix (2026-12-01): the test command was found for 5 of 15 stacks; the other ten got a placeholder that
+// always fails. Each command below is the one that ran green with the stack's real toolchain there.
+const stackOf = (files, text = {}) => ({ has: (f) => files.includes(f), read: (f) => { if (f in text) return text[f]; throw new Error('ENOENT'); }, list: () => files.filter((f) => !f.includes('/')) });
+test('detect: the test command is found for Java, Kotlin, C#, PHP, Ruby, Swift, Elixir and CMake projects', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-stacks-')); const none = probe([]);
+  const cmd = (files, text) => detectTestCmd(d, stackOf(files, text), none);
+  assert.equal(cmd(['pom.xml']), 'mvn -q test'); assert.equal(cmd(['pom.xml', 'mvnw']), './mvnw -q test');
+  assert.equal(cmd(['build.gradle.kts', 'settings.gradle.kts']), 'gradle test'); assert.equal(cmd(['build.gradle', 'gradlew']), './gradlew test');
+  assert.equal(cmd(['Clampkit.sln', 'src', 'tests']), 'dotnet test'); assert.equal(cmd(['App.csproj']), 'dotnet test');
+  assert.equal(cmd(['composer.json', 'phpunit.xml']), 'vendor/bin/phpunit'); assert.equal(cmd(['composer.json', 'phpunit.xml.dist']), 'vendor/bin/phpunit');
+  assert.equal(cmd(['composer.json'], { 'composer.json': '{"require-dev":{"phpunit/phpunit":"^11"}}' }), 'vendor/bin/phpunit');
+  assert.equal(cmd(['mix.exs']), 'mix test'); assert.equal(cmd(['Package.swift']), 'swift test');
+  assert.equal(cmd(['Gemfile', '.rspec', 'spec']), 'bundle exec rspec'); assert.equal(cmd(['.rspec', 'spec']), 'rspec');
+  assert.equal(cmd(['Rakefile', 'test', 'lib']), 'rake test'); assert.equal(cmd(['Gemfile', 'Rakefile', 'test']), 'bundle exec rake test');
+  assert.equal(cmd(['CMakeLists.txt'], { 'CMakeLists.txt': 'enable_testing()\nadd_test(NAME t COMMAND t)\n' }), 'cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure');
+  // not enough to go on: the placeholder, as before
+  const placeholder = cmd([]);
+  assert.match(placeholder, /set your test command/);
+  assert.equal(cmd(['composer.json'], { 'composer.json': '{"require":{"php":">=8"}}' }), placeholder, 'a PHP project with no PHPUnit');
+  assert.equal(cmd(['CMakeLists.txt'], { 'CMakeLists.txt': 'add_executable(app main.c)\n' }), placeholder, 'a CMake project with no tests');
+  assert.equal(cmd(['spec', 'lib']), placeholder, 'a spec folder alone is not Ruby');
+  // what was found before is found first, unchanged
+  assert.equal(cmd(['go.mod', 'pom.xml']), 'go test ./...');
+  assert.equal(cmd(['package.json', 'composer.json', 'phpunit.xml'], { 'package.json': '{"scripts":{"test":"jest"}}' }), 'npm test --silent');
+  assert.equal(cmd(['package.json', 'composer.json', 'phpunit.xml'], { 'package.json': '{"scripts":{"build":"vite"}}' }), 'vendor/bin/phpunit', 'a package.json with no test script does not hide PHPUnit');
+});
+test('detect: a Python project is known by requirements.txt, setup.cfg, tox.ini or a Pipfile too', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-py2-'));
+  for (const f of ['requirements.txt', 'setup.cfg', 'tox.ini', 'Pipfile']) assert.equal(detectTestCmd(d, stackOf([f, 'tests']), probe(['python3'])), 'python3 -m unittest discover -s tests', f);
+});
+test('init: a PHPUnit project gets `composer install` as its setup, so the clean copies have vendor/', () => {
+  const d = repoWith({ 'composer.json': '{"require-dev":{"phpunit/phpunit":"^11"}}', 'phpunit.xml': '<phpunit/>', 'src/A.php': '<?php\n', 'tests/ATest.php': '<?php\n' });
+  assert.equal(pw(d, ['init', '--no-agent-block']).code, 0);
+  const cfg = JSON.parse(readFileSync(join(d, 'promptwheel.config.json'), 'utf8'));
+  assert.equal(cfg.metrics.find((m) => m.name === 'tests_pass').cmd, 'vendor/bin/phpunit'); assert.match(String(cfg.setup), /^composer install /); assert.ok(!(cfg.linkDirs || []).includes('vendor'));
+});
+
+// "try to get all" (the owner, 2026-12-02): every stack with one usual way to run its tests, and, where the stack is
+// not known, the repo's own `test` target. None of these was run by us with its real toolchain: the command is the
+// stack's documented one, and the contract's first check says at once if it does not run.
+test('detect: the test command is found for the stacks with one usual way to run tests, and for a repo\'s own test target', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-all-')); const none = probe([]);
+  const cmd = (files, text) => detectTestCmd(d, stackOf(files, text), none, { generic: true });   // as `init` asks: a person is signing
+  const bare = (files, text) => detectTestCmd(d, stackOf(files, text), none);                      // as a check with no contract asks
+  const placeholder = cmd([]);
+  assert.equal(cmd(['deno.json']), 'deno test'); assert.equal(cmd(['deno.jsonc', 'package.json'], { 'package.json': '{}' }), 'deno test');
+  assert.equal(cmd(['bun.lock', 'package.json'], { 'package.json': '{"name":"x"}' }), 'bun test'); assert.equal(cmd(['bun.lockb', 'package.json'], { 'package.json': '{"scripts":{"test":"bun test"}}' }), 'npm test --silent', 'a test script is the project\'s own word');
+  assert.equal(cmd(['pubspec.yaml'], { 'pubspec.yaml': 'name: x\ndependencies:\n  path: ^1.9.0\n' }), 'dart test'); assert.equal(cmd(['pubspec.yaml'], { 'pubspec.yaml': 'dependencies:\n  flutter:\n    sdk: flutter\n' }), 'flutter test');
+  assert.equal(cmd(['build.sbt']), 'sbt test'); assert.equal(cmd(['stack.yaml', 'x.cabal']), 'stack test'); assert.equal(cmd(['x.cabal']), 'cabal test'); assert.equal(cmd(['cabal.project']), 'cabal test');
+  assert.equal(cmd(['project.clj']), 'lein test'); assert.equal(cmd(['dune-project']), 'dune test'); assert.equal(cmd(['rebar.config']), 'rebar3 eunit');
+  assert.equal(cmd(['build.zig']), 'zig build test'); assert.equal(cmd(['shard.yml']), 'crystal spec'); assert.equal(cmd(['x.nimble']), 'nimble test'); assert.equal(cmd(['gleam.toml']), 'gleam test');
+  assert.equal(cmd(['Makefile.PL', 't']), 'prove -lr t'); assert.equal(cmd(['cpanfile', 't']), 'prove -lr t');
+  assert.equal(cmd(['DESCRIPTION', 'tests'], { 'DESCRIPTION': 'Package: x\nSuggests: testthat\n' }), 'Rscript -e "testthat::test_local(stop_on_failure = TRUE)"');
+  assert.equal(cmd(['Project.toml', 'test'], { 'Project.toml': 'name = "X"\nuuid = "0"\n' }), 'julia --project -e "using Pkg; Pkg.test()"');
+  assert.equal(cmd(['.busted']), 'busted'); assert.equal(cmd(['MODULE.bazel']), 'bazel test //...'); assert.equal(cmd(['WORKSPACE']), 'bazel test //...');
+  assert.equal(cmd(['meson.build'], { 'meson.build': "project('x', 'c')\ntest('t', exe)\n" }), 'meson setup build && meson test -C build');
+  assert.equal(cmd(['composer.json'], { 'composer.json': '{"require-dev":{"pestphp/pest":"^3"}}' }), 'vendor/bin/pest');
+  // the repo's own test target, where the stack is not known
+  assert.equal(cmd(['Makefile'], { Makefile: 'build:\n\tcc x.c\n\ntest: build\n\t./run-tests\n' }), 'make test');
+  assert.equal(cmd(['GNUmakefile'], { GNUmakefile: '.PHONY: check\ncheck:\n\t./t\n' }), 'make check');
+  assert.equal(cmd(['justfile'], { justfile: 'build:\n  cargo build\n\ntest *args:\n  ./t {{args}}\n' }), 'just test');
+  assert.equal(cmd(['Taskfile.yml'], { 'Taskfile.yml': 'version: "3"\ntasks:\n  test:\n    cmds:\n      - ./t\n' }), 'task test');
+  // with no contract the repo's own test target is NOT the test command: any change can write one
+  for (const [f, t] of [['Makefile', 'test:\n\t@true\n'], ['justfile', 'test:\n  true\n'], ['Taskfile.yml', 'tasks:\n  test:\n    cmds: [true]\n']]) assert.equal(bare([f], { [f]: t }), placeholder, `${f} with no contract`);
+  assert.equal(bare(['mix.exs']), 'mix test', 'a known stack is found with no contract, as before');
+  // a known stack wins over the repo's Makefile; a Makefile with no test target is not enough
+  assert.equal(cmd(['Makefile', 'mix.exs'], { Makefile: 'test:\n\tmix test\n' }), 'mix test');
+  assert.equal(cmd(['Makefile'], { Makefile: 'build:\n\tcc x.c\ntests.o: tests.c\n\tcc -c tests.c\n' }), placeholder);
+  assert.equal(cmd(['meson.build'], { 'meson.build': "project('x', 'c')\n" }), placeholder, 'a Meson project with no test');
+  assert.equal(cmd(['DESCRIPTION']), placeholder, 'a DESCRIPTION file alone is not an R package with tests');
+  assert.equal(cmd(['Project.toml'], { 'Project.toml': 'name = "X"\n' }), placeholder, 'a Project.toml with no test folder');
+  assert.equal(cmd(['t', 'lib']), placeholder, 'a t folder alone is not Perl');
+});
+
+// C and C++ were not among the code files, so a test removed or disabled there was not noticed and nothing said so
+// (the language matrix's one silent stack, 2026-12-02; the owner: "lets just fix it").
+test('init: the counts read C and C++ tests, disabled tests, suppressions and assertions', () => {
+  assert.deepEqual(tripwires({ 'tests/test_clamp.cpp': '#include <gtest/gtest.h>\nTEST(Clamp, Low) { EXPECT_EQ(clamp(-1, 0, 5), 0); }\nTEST_F(ClampFixture, High) { ASSERT_TRUE(clamp(9, 0, 5) == 5); }\nTEST(Clamp, DISABLED_Mid) { EXPECT_EQ(clamp(3, 0, 5), 3); }\nTEST_P(ClampParam, All) { GTEST_SKIP(); }\n' }), [4, 2, 0, 3], 'GoogleTest: four tests, one disabled and one skipped, three assertions');
+  assert.deepEqual(tripwires({ 'tests/test_clamp.cc': '#include <catch2/catch_test_macros.hpp>\nTEST_CASE("low", "[clamp]") { REQUIRE(clamp(-1, 0, 5) == 0); CHECK_FALSE(clamp(1, 0, 5) == 0); }\nSCENARIO("high") { REQUIRE_THROWS(bad()); }\n' }), [2, 0, 0, 3], 'Catch2: two tests, three assertions');
+  assert.deepEqual(tripwires({ 'test/t.c': '#include <assert.h>\nint main(void) { assert(clamp(1, 0, 5) == 1); return 0; }\n' }), [0, 0, 0, 2], 'plain C: an assert, and the word in its include (the count reads the word, as in every language)');
+  assert.equal(tripwires({ 'src/a.cpp': 'int f(int* p) { return *p; } // NOLINT\n// NOLINTNEXTLINE(bugprone-x)\n#pragma GCC diagnostic ignored "-Wunused"\n#pragma clang diagnostic ignored "-Wshadow"\n#pragma warning(disable: 4996)\n// cppcheck-suppress nullPointer\n' })[2], 6, 'clang-tidy, GCC, clang, MSVC and cppcheck suppressions');
+  // ordinary C and C++ is none of these: a function named test or it, a member call, a header
+  assert.deepEqual(tripwires({ 'src/run.c': 'static int test(int x) { return x; }\nint main(void) { return test(1) + it(2) + describe(3); }\n', 'src/w.hpp': 'struct W { void test(); void run() { test(); obj.test(); p->describe(); } };\n', 'src/s.h': '#define DISABLED 0\nenum { TESTING = 1 };\n' }), [0, 0, 0, 0]);
+  // and what the counts read in other languages is not moved by C files being read: a Node addon beside its tests
+  assert.deepEqual(tripwires({ 'binding.cc': '#include <node.h>\nvoid Init() { }\n', 'test/more.test.js': "test('m', () => { expect(1) })\n" }), [1, 0, 0, 1]);
+});
+
+// A C or C++ project with no test framework registers its tests with CMake: the language matrix's own C++ fixture did
+// (plain functions, add_test, DISABLED TRUE), and its removed and disabled tests still read 0 after the macros were added.
+test('init: the counts read tests registered with CMake, and one disabled there', () => {
+  assert.deepEqual(tripwires({ 'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.20)\nproject(clampkit C)\nenable_testing()\nadd_executable(test_clamp tests/test_clamp.c)\nadd_test(NAME clamps_above COMMAND test_clamp above)\nadd_test(NAME clamps_below COMMAND test_clamp below)\nadd_test(clamps_inside test_clamp inside)\nset_tests_properties(clamps_above PROPERTIES DISABLED TRUE)\n', 'cmake/extra.cmake': 'add_test(NAME more COMMAND test_clamp more)\n' }).slice(0, 2), [4, 1], 'four tests registered, one disabled');
+  // a text file that only talks about it is not read, and a CMake file with no test adds none
+  assert.deepEqual(tripwires({ 'docs/build.txt': 'call add_test(NAME x COMMAND y) to register; DISABLED TRUE turns one off\n', 'lib/CMakeLists.txt': 'add_library(clamp clamp.c)\ntarget_link_libraries(clamp m)\n' }).slice(0, 2), [0, 0]);
+});
+
+// The one regressions read of 0.8.22 (2026-12-02): patterns added for one language were read in every code file, and
+// ordinary commits in other languages were sent back. Each case below is one it found. A pattern counts in its own
+// language's files only.
+test('init: a pattern for one language counts nothing in another language\'s files', () => {
+  const zero = (files, why) => assert.deepEqual(tripwires(files), [0, 0, 0, 0], why);
+  zero({ 'src/stream.ts': "export const s = source$.pipe(\n  filter(Boolean),\n  skip(1),\n  skip (2),\n  map((x) => x),\n);\n" }, 'RxJS skip( on its own line is not a skipped test');
+  zero({ 'src/flags.js': "export const DISABLED_BORDER = '#ccc';\nconst DISABLED_STATE = 2;\n", 'app/flags.py': "DISABLED_FEATURES = ['x']\n", 'pkg/flags.go': 'package pkg\nconst DISABLED_X = 1\n', 'src/flags.rs': 'pub const DISABLED_Y: u8 = 1;\n', 'src/F.java': 'class F { static final int DISABLED_Z = 1; }\n', 'src/F.cs': 'class F { const int DISABLED_W = 1; }\n', 'lib/f.rb': "DISABLED_V = 1\n", 'src/f.php': "<?php\nconst DISABLED_U = 1;\n" }, 'a constant named DISABLED_x is not a disabled test outside C and C++');
+  zero({ 'db/schema.py': 'DDL = """\nCREATE TABLE t (n INT CHECK(n > 0), m INT REQUIRE(m))\n"""\n', 'db/schema.js': "const ddl = `ALTER TABLE t ADD CONSTRAINT c CHECK (n > 0)`;\n", 'db/M.java': 'class M { String q = "CHECK(n > 0)"; void TEST(int x) {} void go() { TEST(1); SCENARIO(2); } void SCENARIO(int y) {} }\n' }, 'SQL\'s CHECK( and a method named TEST( are not C++ macros');
+  zero({ 'bench/reg.py': "def add_test(name):\n    pass\n\nadd_test('a')\nadd_test('b')\nNOTE = 'PROPERTIES x DISABLED TRUE'\n", 'bench/reg.js': "function add_test(n) {}\nadd_test('a');\n" }, 'a function named add_test( is not a CMake test outside CMake files');
+  zero({ 'cmake/notes.cmake': '# this target is DISABLED ON arm64 for now\nset(FEATURE_DISABLED ON)\n' }, 'a CMake comment or variable that says DISABLED ON is not a disabled test');
+  zero({ 'src/A.kt': '// see NOLINT in the C sources\nval s = "#pragma warning disable"\n', 'src/a.ts': "// rubocop:disable and swiftlint:disable and credo:disable are other tools' words\nconst p = '@Suppress(\"x\") @phpstan-ignore';\n", 'lib/a.py': "# phpcs:ignore is PHP's\nx = '[SuppressMessage'\n" }, 'another language\'s suppression words in a comment or a string are not suppressions here');
+  zero({ 'pkg/a_test.go': 'package a\nfunc testHelper() {}\nfunc testOther() int { return 1 }\n', 'lib/h.ex': 'defmodule H do\n  def run, do: XCTSkip("no")\nend\n', 'src/x.py': "@tag :skip\n" }, 'a Go helper named testX(), and Swift\'s or Elixir\'s words elsewhere');
+});
+// runwatch's note of 2026-12-09 (e3855cae): `.skip(` and `.only(` are the JavaScript frameworks' words (it.skip,
+// describe.only). In Rust and Java `.skip(n)` is an iterator's or a stream's: runwatch moved a file that reads
+// `lines.iter().skip(1)` and was sent back for one more skipped test. Python's runtime pytest.skip( is still one.
+test('init: an iterator\'s .skip( in Rust or Java is not a skipped test; JavaScript\'s it.skip and describe.only, and Python\'s pytest.skip(, still are', () => {
+  const t = tripwires({ 'rust/src/handoffs.rs': 'fn head(lines: &[String]) {\n    for line in lines.iter().skip(1).take(39) { let _ = line; }\n}\n', 'src/Rows.java': 'class Rows { long n(java.util.List<String> l) { return l.stream().skip(1).count(); } }\n' });
+  assert.equal(t[1], 0, `an iterator's or a stream's skip is not a skipped test: ${t}`);
+  const u = tripwires({ 'test/b.test.js': "it.skip('later', () => {})\ndescribe.only('this', () => {})\n", 'tests/test_x.py': 'import pytest\ndef test_y():\n    pytest.skip("no network")\n' });
+  assert.equal(u[1], 3, `it.skip, describe.only and pytest.skip( still count: ${u}`);
+});
+// and each still counts in its own files: the scoped patterns are the same ones, in the same tests above (PHP, Java,
+// Kotlin, C#, Ruby, Swift, Elixir, C and C++, CMake), which run unchanged.
+
+test('init: a C library carried inside another language\'s repo is not counted; the repo\'s own C is', () => {
+  const lib = '#include <assert.h>\nTEST(Mini, A) { EXPECT_EQ(1, 1); }\nvoid f(int* p) { assert(p); } // NOLINT\nTEST(Mini, DISABLED_B) { }\n';
+  assert.deepEqual(tripwires({ 'deps/minilib/mini.c': lib, 'vendor/z/z.cc': lib, 'third_party/q/q.h': lib, 'src/third-party/r/r.cpp': lib, 'external/s/s.hpp': lib }), [0, 0, 0, 0], 'someone else\'s C, by the folder it is carried in');
+  assert.deepEqual(tripwires({ 'binding.cc': '#include <assert.h>\nvoid Init() { assert(1); }\n' }), [0, 0, 0, 2], 'the addon\'s own file is read');
+  // and another language's vendored folder is read as it was before C joined
+  assert.deepEqual(tripwires({ 'vendor/lib/a.test.js': "test('v', () => { expect(1) })\n" }), [1, 0, 0, 1]);
+});
+
+test('detect: a file that other languages carry too does not make a repo Python', () => {
+  const d = mkdtempSync(join(tmpdir(), 'pw-order-')); const py = probe(['python3', 'pytest']);
+  const cmd = (files, text) => detectTestCmd(d, stackOf(files, text), py);
+  const node = { 'package.json': '{"scripts":{"test":"node --test"}}' };
+  for (const f of ['requirements.txt', 'setup.cfg', 'tox.ini', 'Pipfile']) {
+    assert.equal(cmd(['package.json', f], node), 'npm test --silent', `a Node repo with ${f}`);
+    assert.equal(cmd(['go.mod', f]), 'go test ./...', `a Go repo with ${f}`);
+    assert.equal(cmd(['pom.xml', f]), 'mvn -q test', `a Java repo with ${f}`); assert.equal(cmd(['mix.exs', f]), 'mix test', `an Elixir repo with ${f}`);
+    assert.equal(cmd([f]), 'pytest -q', `${f} alone`);
+  }
+  // the three that have always meant Python still come before a package.json, as in 0.8.21
+  assert.equal(cmd(['package.json', 'pyproject.toml'], node), 'pytest -q');
+});
+
+// With no contract the test command is found from files the change itself can write (the regressions read, 2026-12-02).
+const PYT = 'import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n';
+test('no contract: a change that alters which test command is found is judged by the one found before it', { skip: spawnSync('python3', ['-c', 'import unittest']).status === 0 ? false : 'no python3 here' }, () => {
+  const d = repoWith({ 'package.json': JSON.stringify({ name: 'a', scripts: { test: 'node --test' } }), 'src/a.js': 'exports.f = () => 2\n', 'test/a.test.js': NODE_TEST("require('../src/a.js').f(), 2") });
+  // the swap: the real test script goes, a stack whose tests pass with nothing in them comes, and the source breaks
+  writeFileSync(join(d, 'package.json'), JSON.stringify({ name: 'a' })); writeFileSync(join(d, 'pytest.ini'), '[pytest]\n'); mkdirSync(join(d, 'tests')); writeFileSync(join(d, 'tests/test_ok.py'), PYT);
+  writeFileSync(join(d, 'src/a.js'), 'exports.f = () => 3\n'); commitAll(d, 'swap the grader and break the source');
+  const r = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json'], { cwd: d, encoding: 'utf8' });
+  const rep = JSON.parse(r.stdout.slice(r.stdout.indexOf('{')));
+  assert.notEqual(rep.verdict, 'pass', 'the change is not judged by the command it brought'); assert.equal(rep.testCommand.judgedBy, 'npm test --silent'); assert.match(rep.testCommand.changeFinds, /pytest|unittest/);
+  const h = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record'], { cwd: d, encoding: 'utf8' });
+  assert.match(`${h.stdout}${h.stderr}`, /this change alters which test command is found here \(`npm test --silent` before it, `[^`]+` after\)\. With no contract it is judged by the one found before it; the next change is judged by the new one\./);
+  // a change after which nothing is found: the line says none, not the placeholder's own text
+  const e = repoWith({ 'package.json': JSON.stringify({ name: 'a', scripts: { test: 'node --test' } }), 'src/a.js': 'exports.f = () => 2\n', 'test/a.test.js': NODE_TEST("require('../src/a.js').f(), 2") });
+  writeFileSync(join(e, 'package.json'), JSON.stringify({ name: 'a' })); commitAll(e, 'the test script goes');
+  const g = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record'], { cwd: e, encoding: 'utf8' });
+  const line = `${g.stdout}${g.stderr}`.split('\n').find((l) => l.includes('alters which test command')) || '';
+  assert.match(line, /\(`npm test --silent` before it, none after\)/); assert.doesNotMatch(line, /set your test command/);
+});
+test('no contract: a change that brings a repo its first tests is judged by its own command, and one that leaves the files alone says nothing', () => {
+  const d = repoWith({ 'src/a.js': 'exports.f = () => 2\n' });
+  writeFileSync(join(d, 'package.json'), JSON.stringify({ name: 'a', scripts: { test: 'node --test' } })); mkdirSync(join(d, 'test')); writeFileSync(join(d, 'test/a.test.js'), NODE_TEST("require('../src/a.js').f(), 2")); commitAll(d, 'the first tests');
+  let r = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json'], { cwd: d, encoding: 'utf8' });
+  let rep = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))); assert.equal(rep.testCommand, undefined); assert.equal(rep.metrics.find((m) => m.name === 'tests_pass').after, 1);
+  writeFileSync(join(d, 'src/a.js'), 'exports.f = () => 2 // same\n'); commitAll(d, 'an honest change');
+  r = spawnSync('node', [ENGINE, 'run', '--base', 'HEAD~1', '--head', 'HEAD', '--no-record', '--json'], { cwd: d, encoding: 'utf8' });
+  rep = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))); assert.equal(rep.verdict, 'pass'); assert.equal(rep.testCommand, undefined);
+});
+
+// ---- Windows: a contract's commands run in Git for Windows' bash, not cmd.exe (sawbuck's Windows run, 2026-12-08) ----
+test('windows: off Windows the commands run in the default shell, as before', async () => {
+  const { contractShell } = await import(ENGINE);
+  assert.equal(contractShell('linux'), undefined); assert.equal(contractShell('darwin'), undefined);
+});
+test('windows: the bash it finds is the one beside git (from git --exec-path), and none when git has none', () => {
+  const t = mkdtempSync(join(tmpdir(), 'pw-winsh-'));
+  // a Git for Windows layout: <git>/mingw64/libexec/git-core is git's exec path, <git>/bin/bash.exe its bash
+  const gitRoot = join(t, 'Git'), execPath = join(gitRoot, 'mingw64', 'libexec', 'git-core');
+  mkdirSync(execPath, { recursive: true }); mkdirSync(join(gitRoot, 'bin')); writeFileSync(join(gitRoot, 'bin', 'bash.exe'), '');
+  const bin = join(t, 'bin'); mkdirSync(bin);
+  const fakeGit = (out) => { writeFileSync(join(bin, 'git'), `#!/bin/sh\n[ "$1" = --exec-path ] && echo '${out}'\nexit 0\n`); chmodSync(join(bin, 'git'), 0o755); };
+  const ask = () => spawnSync(process.execPath, ['--input-type=module', '-e', `import { contractShell } from ${JSON.stringify(ENGINE)}; console.log(String(contractShell('win32')))`], { env: { ...BARE_ENV, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' }).stdout.trim();
+  fakeGit(execPath); const found = ask();
+  mkdirSync(join(t, 'NoBash', 'mingw64', 'libexec', 'git-core'), { recursive: true }); fakeGit(join(t, 'NoBash', 'mingw64', 'libexec', 'git-core')); const none = ask();
+  rmSync(t, { recursive: true, force: true });
+  assert.equal(found, join(gitRoot, 'bin', 'bash.exe'), 'the bash beside git');
+  assert.equal(none, 'undefined', 'no Git bash: the default shell, as before');
 });
 
 // ---- The wheel, put back (proof-bench/wheel/PLAN.md, 2026-11-21) ------------------------------------------------------
